@@ -14,7 +14,11 @@ local KEEP_TURNS = 30
 local MAX_LINES = 150         -- lines kept per turn
 local FREEZE_MS = 1000        -- a gap between game ticks longer than this is recorded as a freeze
 -- lines that are written to disk at once: the moment control passes to the base game AI
-local WRITE_NOW = { "HAND BACK", "releasing to base AI", "BASE GAME CONTROL", "FULL CONTROL", "NO SPELL SELECTED", "endTurn", "ends the turn" }
+-- (PASS #68: also the turn's opening decision - played, skipped, kept - and every END TURN / KEEP TURN line. Before,
+-- "TurnStarted for ALLY ..." only reached the file at the next freeze or hand-back, so a crash a few seconds into a
+-- turn left the trace looking as if Skynet had not touched it.)
+local WRITE_NOW = { "HAND BACK", "releasing to base AI", "BASE GAME CONTROL", "FULL CONTROL", "NO SPELL SELECTED", "endTurn", "ends the turn",
+  "TurnStarted for", "TurnStarted SKIP", "KEEP TURN", "END TURN", "NO TARGETS FOUND", "NO VISIBLE TARGETS", "AI HIDE" }
 
 T.turns = {}
 T.current = nil

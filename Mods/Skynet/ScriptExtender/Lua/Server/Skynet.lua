@@ -34,7 +34,8 @@ local Settings = {
     -- When false, Skynet never picks Wildshape/Polymorph-type spells for enemies (a crash in a long fight
     -- followed a Ritual Druid casting a modded Wildshape form; casting one stalled the game for seconds).
     EnemyAllowWildshape = false,
-    EnablePassiveCapping = 20,      -- Max passives before spell eval is capped (0=disabled, 1-100)
+    -- PASS #95: the most spells Skynet weighs per character (0 = every spell); replaces the old Passive Cap
+    SpellsWeighed = 60,
     -- Adaptive targeting (Intelligence/Wisdom tiers) — see Maintenance history pass #21.
     -- Master toggle; when false, PickBestTarget behaves exactly as before this feature existed.
     EnableAdaptiveTargeting = true,
@@ -172,10 +173,35 @@ local function safeCall(fn, ...)
     return nil
 end
 
+-- PASS #67 (2026-11-26/27): origin companions outside the party. Every recruitable origin (Wyll, Shadowheart,
+-- Lae'zel, Gale, Astarion, Karlach, Jaheira, Minsc ... - all named "S_Player_<Name>") can fight beside the party
+-- before joining (Wyll in the Emerald Grove raid) or against it (turned hostile). The name pattern made them a
+-- "player" in every case, so Skynet left their turns to the base game AI - which, with this mod list, crashed the
+-- game on Wyll's turn in the raid. They now count as players only while they really are in the party
+-- (IsPartyMember), checked fresh every time and never cached: outside the party Skynet plays them like any ally or
+-- enemy; once they join it leaves them alone. Origins without the pattern (Halsin, Minthara) were already checked
+-- this way below. (No new file-level locals: this file is at Lua's 200-local limit.)
+-- 2026-11-27: the first version also accepted Osi.IsPlayer == 1. That was dropped on a wrong reading (no Skynet
+-- lines in the turn trace was taken to mean Skynet skipped Wyll; the trace only writes those lines later). The Osiris
+-- log of that session shows Skynet DID take his turn (ApplyStatus "PAUSED" on S_Player_Wyll), so IsPlayer was 0 for
+-- him there. IsPartyMember(x, 0) alone is kept: it is the "only while in the party" rule as stated and the check the
+-- game's own QRY_IsPlayerActor uses. The real reason the game still crashed on his turn: see PASS #68.
+
 -- Safe player check (available to all listeners; copied from bootstrap pattern)
 local function IsPlayerCharacterSafe(c)
     if not c or c == "" then return false end
     local cs = tostring(c)
+    local lcName = string.lower(cs)
+    if lcName:find("s_player_", 1, true) or lcName:find("s_gustav", 1, true) then
+        local okM, inParty = pcall(Osi.IsPartyMember, cs, 0)
+        if okM and inParty == 1 then return true end
+        Skynet_OriginOutsideLogged = Skynet_OriginOutsideLogged or {}
+        if not Skynet_OriginOutsideLogged[lcName] then
+            Skynet_OriginOutsideLogged[lcName] = true
+            pcall(Ext.Utils.Print, "[Skynet] " .. cs .. " is not in the party: Skynet plays their turns (as ally or enemy) until they join")
+        end
+        return false
+    end
     -- Check cache first. PASS #66: "other" is no longer trusted here — IsActualEnemy writes it too, without
     -- asking whether the character is a player, so a custom avatar could be cached "other" before this ran.
     -- This check keeps its own answer under "pc|<uuid>" (same table, so it is cleared with FactionCache).
@@ -184,12 +210,7 @@ local function IsPlayerCharacterSafe(c)
     if cached == "ally" or cached == "enemy" then return false end
     local pk = "pc|" .. cs
     if FactionCache[pk] ~= nil then return FactionCache[pk] end
-    -- FAST PATH: string pattern — all BG3 player UUIDs contain "S_Player_" or "S_Gustav"
-    local cl = string.lower(cs)
-    if cl:find("s_player_") or cl:find("s_gustav") then
-        FactionCache[cs] = "player"
-        return true
-    end
+    -- (The old fast path - any "S_Player_"/"S_Gustav" name is a player - is replaced by the PASS #67 check above.)
     -- PASS #66: the Osi checks below never ran. Each was wrapped in `if type(Osi.X) == "function"`, which is
     -- always false in this bg3se build (Osi functions are userdata), so only the name pattern above ever
     -- recognised a party member: a custom avatar (Humans_Male_Player_Dev_...) or a modded companion was "not a
@@ -548,6 +569,9 @@ end
 local MOVEMENT_RESTRICTING_STATUSES = {
     WEBBED = true, ENTANGLED = true, RESTRAINED = true,
     LEVITATED = true, CANT_MOVE = true,
+    -- PASS #99: Turned (SG_Fleeing) — must flee the turner, can only Dash or escape. Hand the turn to the base game
+    -- AI which naturally respects the fleeing behavior (https://bg3.wiki/wiki/Turned).
+    TURNED = true,
 }
 local function IsMovementRestricted(uuid)
     if not uuid or uuid == "" then return false end
@@ -728,6 +752,12 @@ end
 -- the scoped call succeeds but its result doesn't even contain that character, that's a second,
 -- independent signal the scoped id is stale for this turn specifically, logged here so a future
 -- log makes the failure directly visible instead of requiring code-reading to diagnose.
+-- PASS #69: forward declarations. GetDownedAllies and GetEnemyTargets (just below) call these three, which are defined
+-- further down the file - so inside them the names were NIL GLOBALS, and the first character in a non-empty combatant
+-- list would have raised "attempt to call a nil value". That never showed only because the list was always empty
+-- (see the DB_Is_InCombat note in Skynet_GetKnownCombatants). Declared here; their `function X` definitions below assign
+-- these locals, so the main chunk's local count (200, Lua's limit) is unchanged.
+local IsActualEnemy, IsActualAlly, GetDistanceBetween
 local function Skynet_GetKnownCombatants(actingCharUuid)
     local seen = {}
     local list = {}
@@ -770,17 +800,49 @@ local function Skynet_GetKnownCombatants(actingCharUuid)
         for _, row in pairs(rows) do addUuid(row and row[1]) end
     end
 
+    -- PASS #69 (2026-11-27): the game's own record of who is in which fight. Neither source above exists in this
+    -- game - there is no Osi.GetCombatantsInCombat query and no DB_IsCharacterInCombat database; both pcalls fail
+    -- silently - so this list always came back EMPTY: every ally turn logged "NO TARGETS FOUND" (the Grove raid: the
+    -- Tiefling leader, Wyll, the adventurer leader; the ogre fight described above), and the enemy-side NPC targeting
+    -- (pass #29), combat scoping (pass #38) and Skynet_CombatSides never had anything to work with. The game keeps
+    -- DB_Is_InCombat(_Character, _CombatGuid): its dump in the Osiris log lists Wyll, the goblins, the tieflings and the
+    -- party under the raid's combat 1088b79e and the mephits under a second fight, d9c919ba. With actingCharUuid, only
+    -- the acting character's own fight is returned (another fight's hostiles are not its targets).
+    local iOk, iRows = pcall(function() return Osi.DB_Is_InCombat:Get(nil, nil) end)
+    if iOk and type(iRows) == "table" then
+        local function idKey(s) s = safeStr(s) return s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$") or s end
+        local myCombat = nil
+        if actingCharUuid and actingCharUuid ~= "" then
+            local actKey = idKey(actingCharUuid)
+            for _, row in pairs(iRows) do
+                if row and idKey(row[1]) == actKey then myCombat = safeStr(row[2]) break end
+            end
+        end
+        for _, row in pairs(iRows) do
+            if row and (myCombat == nil or safeStr(row[2]) == myCombat) then addUuid(row[1]) end
+        end
+    end
+
     return list
 end
 
+-- PASS #69: this never ran with anyone in the list (Skynet_GetKnownCombatants was always empty). Now that it does:
+-- the caster's OWN fight only, and "allies" of the CASTER - for an enemy of the party (both callers: the enemy
+-- downed system and enemy heal scoring) that is other enemies of the party, not the party's allies (IsActualAlly),
+-- which would have had goblins healing downed tieflings.
 local function GetDownedAllies(enemyId)
     local downed = {}
-    local combatants = Skynet_GetKnownCombatants()
+    local combatants = Skynet_GetKnownCombatants(enemyId)
+    local casterIsAlly = IsActualAlly(enemyId)
     for _, c in ipairs(combatants) do
         local uuid = safeStr(c)
-        if uuid ~= "" and uuid ~= enemyId and IsActualAlly(uuid) and IsDowned(uuid) then
-            local dist = GetDistanceBetween(enemyId, uuid)
-            table.insert(downed, { uuid = uuid, dist = dist })
+        if uuid ~= "" and uuid ~= enemyId and IsDowned(uuid) then
+            local sameSide
+            if casterIsAlly then sameSide = IsActualAlly(uuid) else sameSide = IsActualEnemy(uuid) end
+            if sameSide then
+                local dist = GetDistanceBetween(enemyId, uuid)
+                table.insert(downed, { uuid = uuid, dist = dist })
+            end
         end
     end
     table.sort(downed, function(a, b) return a.dist < b.dist end)
@@ -1180,6 +1242,178 @@ local function Skynet_ResetShortRestLimitedSpells(casterUuid)
     end
 end
 
+-- PASS #87: once-per-turn spells (Cooldown "OncePerTurn" / "OncePerTurnNoRealtime"). Reported live with RogueTest:
+-- enemies cast Ready Attack (Shout_ReadyAttack) more than once in the same turn. Skynet's casts are forced, so the
+-- engine neither starts the cooldown nor spends the action, and Skynet itself only remembered "already cast this
+-- turn" for self-buffs (pass #25), not for a spell it picked as the turn's attack: the extra-attack / leftover passes
+-- could pick it again, and after a hand-back the base game AI still sees it as ready. Now every once-per-turn spell
+-- Skynet queues is remembered until that character's turn ends: it is never a candidate again that turn, the three
+-- cast chokepoints refuse a second one, and the base game AI casting it again counts as misusing the leftovers
+-- (pass #62 rule: Skynet keeps that character's leftovers from its next turn). Different once-per-turn spells
+-- (Ready Attack and Overwatch) can still both be cast in one turn.
+SkynetOncePerTurn = SkynetOncePerTurn or { turns = {} }   -- resolved uuid -> { combat, queued = {spell=n}, seen = {spell=n} }
+
+function SkynetOncePerTurn.isOncePerTurn(spellId)
+    local cd = Skynet_GetSpellCooldownType(spellId)
+    return cd == "OncePerTurn" or cd == "OncePerTurnNoRealtime"
+end
+
+function SkynetOncePerTurn.rec(caster, create)
+    local key = resolveUuid(caster)
+    if key == "" then return nil end
+    local combat = tostring(CurrentCombatId or "")
+    local r = SkynetOncePerTurn.turns[key]
+    if r and r.combat ~= combat then r = nil; SkynetOncePerTurn.turns[key] = nil end
+    if not r and create then
+        r = { combat = combat, queued = {}, seen = {} }
+        SkynetOncePerTurn.turns[key] = r
+    end
+    return r
+end
+
+-- true when Skynet already queued this once-per-turn spell for this caster this turn
+function SkynetOncePerTurn.used(caster, spellId)
+    if not spellId or spellId == "" then return false end
+    local r = SkynetOncePerTurn.rec(caster, false)
+    if not (r and (r.queued[spellId] or 0) > 0) then return false end
+    return SkynetOncePerTurn.isOncePerTurn(spellId)
+end
+
+-- chokepoint gate: true (and a log line) when this cast would be a second one this turn
+function SkynetOncePerTurn.blocks(caster, spellId)
+    if not SkynetOncePerTurn.used(caster, spellId) then return false end
+    log("  ONCE PER TURN BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1, 30) .. " — already cast this turn")
+    return true
+end
+
+-- a cast Skynet queued (called by the chokepoints on success)
+function SkynetOncePerTurn.note(caster, spellId)
+    -- PASS #89: remember that a weapon attack went out this turn (a weapon coating after it is too late)
+    if spellId and spellId ~= "" and Skynet_IsWeaponAttackSpell and Skynet_IsWeaponAttackSpell(spellId) then
+        local wr = SkynetOncePerTurn.rec(caster, true)
+        if wr then wr.weaponAttacked = true end
+    end
+    -- PASS #105: a surge Skynet queued is its own (its plan spends the extra action), not the base game AI's
+    if SkynetSurge and SkynetSurge.isSurge(spellId) then SkynetSurge.noteOwn(caster, spellId) end
+    if not spellId or spellId == "" or not SkynetOncePerTurn.isOncePerTurn(spellId) then return end
+    local r = SkynetOncePerTurn.rec(caster, true)
+    if r then r.queued[spellId] = (r.queued[spellId] or 0) + 1 end
+end
+
+-- CastSpell feed (any caster): more casts of a once-per-turn spell than Skynet queued = the base game AI repeated it
+function SkynetOncePerTurn.castSeen(caster, spellId)
+    if caster == "" or not spellId or spellId == "" or not SkynetOncePerTurn.isOncePerTurn(spellId) then return end
+    local r = SkynetOncePerTurn.rec(caster, true)
+    if not r then return end
+    r.seen[spellId] = (r.seen[spellId] or 0) + 1
+    if r.seen[spellId] >= 2 and r.seen[spellId] > (r.queued[spellId] or 0) then
+        log("  ONCE PER TURN: " .. tostring(caster):sub(1, 40) .. " cast " .. tostring(spellId) .. " " .. r.seen[spellId] ..
+            " times this turn (Skynet queued " .. (r.queued[spellId] or 0) .. ") — the base game AI repeated it")
+        if Skynet_FlagBaseAIMisuse then
+            Skynet_FlagBaseAIMisuse(caster, "cast " .. tostring(spellId) .. " again in the same turn (a once-per-turn ability)")
+        end
+    end
+end
+
+function SkynetOncePerTurn.turnEnded(character)
+    local key = resolveUuid(character)
+    if key ~= "" then SkynetOncePerTurn.turns[key] = nil end
+end
+
+-- PASS #89 (reported live, Grove raid 2026-12-04: the goblin captain and the adventurer leader cast Shout_Poison_coat_ER
+-- after their attacks): weapon coatings are cast before a weapon attack (Skynet_SelfPrepare, Priority 0.9) and never
+-- after one in the same turn (Skynet_UselessActionWhy).
+function Skynet_IsWeaponCoatSpell(spellId)
+    local s = string.lower(tostring(spellId or ""))
+    if s == "" or s:find("dip", 1, true) then return false end   -- Dip has its own rule (#59)
+    return s:find("coat", 1, true) ~= nil or s:find("poisonweapon", 1, true) ~= nil
+end
+
+function Skynet_WeaponCoatActive(caster, spellId)
+    if not (SkynetGates and SkynetGates.statusesFor) then return false end
+    local ok, statuses = pcall(SkynetGates.statusesFor, spellId)
+    if not ok or type(statuses) ~= "table" then return false end
+    for _, status in ipairs(statuses) do
+        local okS, v = pcall(function() return Osi.HasActiveStatus(caster, status) end)
+        if okS and v == 1 then return true end
+    end
+    return false
+end
+
+-- PASS #90: RogueTest's readied stances (Ready Attack, Overwatch): they only act later, when a foe moves.
+function Skynet_IsReadyStance(spellId)
+    local s = string.lower(tostring(spellId or ""))
+    return s:find("readyattack", 1, true) ~= nil or s:find("overwatch", 1, true) ~= nil
+end
+
+-- A weapon attack: its spell roll is a melee/ranged WEAPON attack, or it is a plain main/off-hand attack.
+function Skynet_IsWeaponAttackSpell(spellId)
+    local s = string.lower(tostring(spellId or ""))
+    if s == "" then return false end
+    if s:find("mainhandattack", 1, true) or s:find("offhandattack", 1, true) then return true end
+    local ok, roll = pcall(function()
+        local st = Ext.Stats.Get(spellId)
+        local r = st and st.SpellRoll
+        if type(r) == "table" then
+            local parts = {}
+            for _, v in pairs(r) do parts[#parts + 1] = tostring(v) end
+            return table.concat(parts, ";")
+        end
+        return tostring(r or "")
+    end)
+    return ok and roll ~= nil and roll:find("WeaponAttack", 1, true) ~= nil
+end
+
+-- PASS #88 (reported live, the Grove raid: Wyll spent a turn at 56% HP on JWL_Shout_ForageContainer + Ready Attack):
+--   * Forage (the JWL_ forage actions) does nothing in a fight: never a candidate, never cast.
+--   * RogueTest's Ready Attack only triggers for an owner NOT wielding an ammunition weapon (Interrupt_ReadyAttack_CM:
+--     "not WieldingWeapon('Ammunition'...)"), and Overwatch only fires with one (Shout_Overwatch WeaponTypes
+--     "Ammunition", Projectile_SnapShot). So: Ready Attack needs a melee weapon or no weapon at all (claws, fists);
+--     Overwatch needs a ranged weapon. An archer carrying both (bow + dagger) may use each once per turn (pass #87),
+--     which is what the user wants for ranged enemies. Neither is cast while its own status is still up.
+-- Returns a reason string when the spell must not be used now, nil otherwise.
+function Skynet_UselessActionWhy(caster, spellId)
+    local s = string.lower(tostring(spellId or ""))
+    if s == "" then return nil end
+    if s:find("forage", 1, true) then return "Forage does nothing in a fight" end
+    -- PASS #89: a weapon coating goes on before the attacks, never after one, and not while the coating is still on
+    if Skynet_IsWeaponCoatSpell and Skynet_IsWeaponCoatSpell(spellId) then
+        if Skynet_WeaponCoatActive(caster, spellId) then return "the weapon is already coated" end
+        local r = SkynetOncePerTurn and SkynetOncePerTurn.rec(caster, false)
+        if r and r.weaponAttacked then return "coating after a weapon attack this turn is too late" end
+        return nil
+    end
+    local isReady = s:find("readyattack", 1, true) ~= nil
+    local isOverwatch = s:find("overwatch", 1, true) ~= nil
+    if not (isReady or isOverwatch) then return nil end
+    local function equipped(slot)
+        local ok, item = pcall(function() return Osi.GetEquippedItem(caster, slot) end)
+        return ok and item ~= nil and item ~= ""
+    end
+    local function active(status)
+        local ok, v = pcall(function() return Osi.HasActiveStatus(caster, status) end)
+        return ok and v == 1
+    end
+    if isReady then
+        if active("READYATTACKOWNER") then return "Ready Attack is already up" end
+        if equipped("Ranged Main Weapon") and not equipped("Melee Main Weapon") then
+            return "Ready Attack needs a melee weapon (it never triggers with a bow or crossbow)"
+        end
+    else
+        if active("OVERWATCHOWNER") then return "Overwatch is already up" end
+        if not equipped("Ranged Main Weapon") then return "Overwatch needs a ranged weapon" end
+    end
+    return nil
+end
+
+-- chokepoint form: logs and returns true when refused
+function Skynet_UselessActionBlocks(caster, spellId)
+    local why = Skynet_UselessActionWhy(caster, spellId)
+    if not why then return false end
+    log("  USELESS ACTION BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1, 30) .. " — " .. why)
+    return true
+end
+
 -- PASS #50: apcs_RestSystem's "Meditate" lets the party simulate a long rest mid-day WITHOUT a
 -- real engine long rest ever firing (confirmed via Status_BOOST.txt: apcs_MEDITAT's
 -- OnRemoveFunctors calls ResetCooldowns(UntilRest)/ResetCooldowns(UntilRestPerItem) and then
@@ -1246,45 +1480,236 @@ local BASIC_WEAPON_ATTACK_SPELLS = {
     ["target_offhandattack"] = true,
 }
 
--- Resolves whether casterId's currently equipped weapon is ranged or melee, using the
--- documented Osiris query GetEquippedItem plus IsRangedWeapon. Both calls are defensively
--- pcall-wrapped: if either is unavailable or errors on this SE build, this returns nil so
--- callers fall back to their previous (pre-pass-#20) behavior rather than breaking anything.
+-- Resolves whether casterId fights at range or in melee and how far its weapon reaches: { isRanged, isMelee,
+-- rangeMeters[, normal] }. Used for walking (how close to get), the post-attack back-off and the hazard planner.
+-- PASS #102: this asked Osi.GetEquippedItem for the slot "Weapon", which BG3 doesn't have (the slots are "Melee Main
+-- Weapon", "Ranged Main Weapon"...), so every character read as an unarmed melee fighter (1.5 m) and an archer still
+-- walked up to 2.5 m of its target after a Dash - the pass #20 report this was meant to fix. Now an archer
+-- (Skynet_IsRangedFighter below) reaches as far as its bow or crossbow, anyone else as far as its melee weapon. The
+-- helpers keep their own per-turn caches (LOSCache).
 local function Skynet_GetCasterWeaponRangeInfo(casterId)
     if not casterId or casterId == "" then return nil end
-    -- PERF (pass #24): this is called from GetSpellProperties for EVERY basic weapon attack
-    -- (Target_MainHandAttack etc.) evaluated, which itself is called once per spell per
-    -- reachability check — for a caster with a basic attack among many spells that's several
-    -- uncached Osiris queries (GetEquippedItem + IsRangedWeapon) repeated identically many
-    -- times in the same turn, since a creature's equipped weapon essentially never changes
-    -- mid-turn. Cache per turn, piggybacking on LOSCache (reset every turn in Skynet_AITurn)
-    -- with a prefixed key rather than a new top-level local — see the identical technique
-    -- and rationale just above at the "unreachable" log dedup, pass #24.
-    local cacheKey = "__weaponRange__" .. tostring(casterId)
-    local cached = LOSCache[cacheKey]
-    if cached ~= nil then
-        if cached == false then return nil end
-        return cached
+    if Skynet_IsRangedFighter and Skynet_IsRangedFighter(casterId) then
+        local info = Skynet_RangedWeaponInfo(casterId)
+        return { isRanged = true, isMelee = false, rangeMeters = (type(info) == "table" and info.reach) or 18,
+                 normal = type(info) == "table" and info.normal or nil }
     end
-    local itemOk, weaponItem = pcall(function() return Osi.GetEquippedItem(casterId, "Weapon") end)
-    if not itemOk or not weaponItem or weaponItem == "" then
-        -- No weapon equipped at all — unarmed is melee range.
-        local result = {isRanged = false, isMelee = true, rangeMeters = 1.5}
-        LOSCache[cacheKey] = result
-        return result
+    return { isRanged = false, isMelee = true,
+             rangeMeters = (Skynet_MeleeWeaponReach and Skynet_MeleeWeaponReach(casterId)) or 1.5 }
+end
+
+-- ==================== PASS #101: BOWS AND CROSSBOWS REACH AS FAR AS THE WEAPON DOES ====================
+-- Reported live (Grove raid 2026-12-10): Zevlor, up on the gate with a crossbow, never fired at the goblins 17.8-21 m
+-- away; he cast Sacred Weapon every turn and handed the turn over. A weapon shot's range is its TargetRadius
+-- "RangedMainWeaponRange" (whatever is in the ranged slot), but GetSpellProperties only read the spell's Range field,
+-- which BG3 spells don't use, so Projectile_MainHandAttack and every special shot were judged at a flat 9 m. They now
+-- reach as far as the weapon in the ranged slot: its WeaponRange stat read in game, so a mod that changes it counts
+-- (TrueRange: a heavy crossbow 121 m, capped by ExtraData RangeBoostedGlobalCap, TrueRange's "long range" setting).
+-- Nothing in the ranged slot: the shot reaches nobody. TrueRange gives a shot past the weapon's normal range
+-- disadvantage (its passive TR_<weapon>Range; the normal ranges per ruleset are TrueRange.khn's); PickBestTarget
+-- prefers a foe inside it. `RANGED WEAPON:` is logged once per turn per shooter.
+SkynetRanged = SkynetRanged or {}
+SkynetRanged.tokenCache = {}
+-- TrueRange.khn: TR_LongRangeCheck (ruleset "DnD5e", its default) / TR_LongRangeCheckOriginal (ruleset "BG3")
+SkynetRanged.TRUE_RANGE_NORMAL = {
+  TR_LongbowRange = { dnd = 45, bg3 = 25 },
+  TR_HeavyCrossbowRange = { dnd = 30, bg3 = 22 },
+  TR_ShortbowRange = { dnd = 24, bg3 = 18 },
+  TR_HandCrossbowRange = { dnd = 9, bg3 = 14 },
+  TR_DartRange = { dnd = 6, bg3 = 12 },
+  TR_ArtificerGauntletRange = { dnd = 28, bg3 = 15 },
+  TR_ArtificerPistolRange = { dnd = 9, bg3 = 15 },
+  TR_ArtificerRifleRange = { dnd = 12, bg3 = 18 },
+}
+
+-- true for a spell aimed as far as the ranged weapon reaches (TargetRadius RangedMainWeaponRange / RangedOffHand...)
+function Skynet_RangedWeaponSpell(spellId)
+  local id = tostring(spellId or "")
+  local c = SkynetRanged.tokenCache[id]
+  if c ~= nil then return c end
+  local result = false
+  pcall(function()
+    local st = Ext.Stats.Get(id)
+    local tr = st and string.lower(tostring(st.TargetRadius or "")) or ""
+    result = tr:find("ranged", 1, true) ~= nil and tr:find("weaponrange", 1, true) ~= nil
+  end)
+  SkynetRanged.tokenCache[id] = result
+  return result
+end
+
+-- The caster's ranged weapon: { reach = m, normal = m or nil (TrueRange: no disadvantage within), name = stats id };
+-- nil when the ranged slot is empty, false when it couldn't be read. Once per turn (LOSCache is reset every turn).
+function Skynet_RangedWeaponInfo(casterId)
+  local caster = resolveUuid(casterId)
+  if caster == "" then return false end
+  local key = "__rangedWeapon__" .. caster
+  local cached = LOSCache[key]
+  if cached ~= nil then
+    if cached == "none" then return nil end
+    return cached
+  end
+  local okI, item = pcall(function() return Osi.GetEquippedItem(caster, "Ranged Main Weapon") end)
+  if not okI then LOSCache[key] = false return false end
+  if item == nil or item == "" then LOSCache[key] = "none" return nil end
+  local info = { reach = 18, normal = nil, name = "?" }
+  pcall(function()
+    local e = Ext.Entity.Get(item)
+    local statsId = e and e.Data and e.Data.StatsId
+    if not statsId or statsId == "" then
+      local okS, s = pcall(function() return Osi.GetStatString(item) end)
+      statsId = okS and s or nil
     end
-    local rangedOk, isRangedVal = pcall(function() return Osi.IsRangedWeapon(weaponItem) end)
-    if rangedOk and isRangedVal == 1 then
-        local result = {isRanged = true, isMelee = false, rangeMeters = 18}
-        LOSCache[cacheKey] = result
-        return result
-    elseif rangedOk and isRangedVal == 0 then
-        local result = {isRanged = false, isMelee = true, rangeMeters = 1.5}
-        LOSCache[cacheKey] = result
-        return result
+    if statsId and statsId ~= "" then
+      info.name = tostring(statsId)
+      local st = Ext.Stats.Get(statsId)
+      local wr = st and tonumber(st.WeaponRange)
+      if wr and wr > 0 then info.reach = wr / 100 end
     end
-    LOSCache[cacheKey] = false -- couldn't determine this turn — remember that, don't retry every call
-    return nil -- couldn't determine — let the caller fall back to its old behavior
+  end)
+  pcall(function()
+    local cap = tonumber(Ext.Stats.GetStatsManager().ExtraData.RangeBoostedGlobalCap)
+    if cap and cap > 0 and cap < info.reach then info.reach = cap end
+  end)
+  local sharp = false
+  pcall(function() sharp = Osi.HasPassive(caster, "Sharpshooter_Bonuses") == 1 end)
+  if not sharp then
+    for passive, ranges in pairs(SkynetRanged.TRUE_RANGE_NORMAL) do
+      local okP, has = pcall(function() return Osi.HasPassive(caster, passive) end)
+      if okP and has == 1 then
+        local bg3 = false
+        pcall(function() bg3 = tostring(Ext.Stats.Get(passive).Boosts or ""):find("TR_LongRangeCheckOriginal", 1, true) ~= nil end)
+        info.normal = math.min(info.reach, bg3 and ranges.bg3 or ranges.dnd)
+        info.ruleset = bg3 and "BG3" or "DnD5e"
+        break
+      end
+    end
+  end
+  LOSCache[key] = info
+  log(string.format("  RANGED WEAPON: %s — %s reaches %.0f m%s", caster:sub(1, 30), info.name, info.reach,
+    info.normal and string.format(", no disadvantage within %.0f m (TrueRange %s)", info.normal, info.ruleset) or ""))
+  return info
+end
+
+-- true when a weapon shot from casterId at that distance has TrueRange's long-range disadvantage
+function Skynet_LongRangeShot(casterId, spellId, dist)
+  if not dist or not Skynet_RangedWeaponSpell(spellId) then return false end
+  local info = Skynet_RangedWeaponInfo(casterId)
+  return type(info) == "table" and info.normal ~= nil and dist > info.normal
+end
+
+-- ==================== PASS #102: EVERY SPELL REACHES AS FAR AS ITS OWN DATA SAYS ====================
+-- User, 2026-12-10, after #101: "fix all ranges". GetSpellProperties read a spell's reach from its Range field, which
+-- BG3 only fills for cones and zones (Burning Hands 5), so every other spell got 9 m: Fire Bolt / Eldritch Blast /
+-- Healing Word (18 m) were judged too short, Cure Wounds / Shocking Grasp / Help (1.5 m) and every weapon strike too
+-- long. A spell's reach is its TargetRadius: a number, or the weapon's ("MeleeMainWeaponRange": the melee weapon's
+-- WeaponRange, 1.5 m, a reach weapon 2.5 m; "RangedMainWeaponRange": #101). A Shout reaches as far as its area. A
+-- touch spell (aimed, 3 m or less, weapon strikes included) is measured edge to edge in game, so Skynet_SpellReach
+-- adds both bodies (Bound.AIBounds Hit radius, 0.5 m if it can't be read). Until now a strike "reached" 9 m and the
+-- forced cast had the game walk the caster in on its own; now a strike reaches a foe the caster can walk up to this
+-- turn, and Skynet does that walk itself first (Skynet_WalkInReach / Skynet_WalkUpBeforeCast, further down).
+SkynetReach = SkynetReach or {}
+SkynetReach.foes = SkynetReach.foes or {}   -- caster -> this turn's foe list (set by Skynet_AITurn, for the #81 check)
+SkynetReach.TOUCH_MAX = 3.0                 -- an aimed spell reaching this far or less is a touch spell
+SkynetReach.BODY_DEFAULT = 0.5              -- a body's radius when the game's can't be read
+SkynetReach.CAST_SLACK = 1.0                -- a gap this small the game closes itself (Skynet plans no walk under 1 m)
+SkynetReach.meleeTokenCache = {}
+
+-- true for a spell that reaches as far as the melee weapon (TargetRadius MeleeMainWeaponRange / MainMeleeWeaponRange)
+function Skynet_MeleeWeaponSpell(spellId)
+  local id = tostring(spellId or "")
+  local c = SkynetReach.meleeTokenCache[id]
+  if c ~= nil then return c end
+  local result = false
+  pcall(function()
+    local st = Ext.Stats.Get(id)
+    local tr = st and string.lower(tostring(st.TargetRadius or "")) or ""
+    result = tr:find("melee", 1, true) ~= nil and tr:find("weaponrange", 1, true) ~= nil
+  end)
+  SkynetReach.meleeTokenCache[id] = result
+  return result
+end
+
+-- How far the caster's melee weapon reaches (its WeaponRange; 1.5 m unarmed or unreadable). Once per turn.
+function Skynet_MeleeWeaponReach(casterId)
+  local caster = resolveUuid(casterId)
+  if caster == "" then return 1.5 end
+  local key = "__meleeReach__" .. caster
+  if LOSCache[key] then return LOSCache[key] end
+  local reach = 1.5
+  pcall(function()
+    local item = Osi.GetEquippedItem(caster, "Melee Main Weapon")
+    if item == nil or item == "" then return end
+    local e = Ext.Entity.Get(item)
+    local statsId = e and e.Data and e.Data.StatsId
+    if not statsId or statsId == "" then statsId = Osi.GetStatString(item) end
+    local st = statsId and statsId ~= "" and Ext.Stats.Get(statsId)
+    local wr = st and tonumber(st.WeaponRange)
+    if wr and wr >= 100 and wr <= 1000 then reach = wr / 100 end
+  end)
+  LOSCache[key] = reach
+  return reach
+end
+
+-- A body's radius (the game's own hit bounds), once per turn.
+function Skynet_BodyRadius(uuid)
+  local id = resolveUuid(uuid)
+  if id == "" then return SkynetReach.BODY_DEFAULT end
+  local key = "__body__" .. id
+  if LOSCache[key] then return LOSCache[key] end
+  local r = SkynetReach.BODY_DEFAULT
+  pcall(function()
+    local v = Ext.Entity.Get(id).Bound.Bound.AIBounds.Hit.Radius
+    if type(v) == "number" and v > 0.1 and v < 6 then r = v end
+  end)
+  LOSCache[key] = r
+  return r
+end
+
+-- Centre-to-centre distance at which props' spell reaches targetId from casterId (no walking).
+function Skynet_SpellReach(props, casterId, targetId)
+  if not props then return 0 end
+  local r = props.rangeMeters or 0
+  if props.touch and r > 0 then r = r + Skynet_BodyRadius(casterId) + Skynet_BodyRadius(targetId) end
+  return r
+end
+
+-- An archer: a bow or crossbow in the ranged slot that it can shoot (arrows, with apcs_RestSystem), and either a
+-- ranged archetype (ranged, ranged_smart, goblin_ranged...) or no melee weapon. A sword-and-crossbow fighter (Zevlor,
+-- melee_smart) or a goblin with a spare shortbow fights in melee: it still shoots whenever the shot is its best
+-- choice, but walks in when nothing reaches and doesn't back off after attacking. Once per turn, logged (ARCHER:).
+function Skynet_IsRangedFighter(casterId)
+  local caster = resolveUuid(casterId)
+  if caster == "" then return false end
+  local key = "__rangedFighter__" .. caster
+  if LOSCache[key] ~= nil then return LOSCache[key] end
+  local result, why = false, nil
+  local info = Skynet_RangedWeaponInfo(caster)
+  if type(info) == "table" then
+    local noArrows = false
+    pcall(function()
+      local p = SkynetSpells.read("Projectile_MainHandAttack")
+      noArrows = (p and p.needsArrows and not SkynetSpells.hasArrows(caster)) and true or false
+    end)
+    if noArrows then
+      why = "its " .. tostring(info.name) .. " has no arrows (apcs_RestSystem)"
+    else
+      local arche = ""
+      pcall(function() arche = string.lower(tostring((SkynetGates.defaultArchetype(caster)) or "")) end)
+      if arche:find("ranged", 1, true) or arche:find("archer", 1, true) then
+        result, why = true, "archetype " .. arche
+      else
+        local okM, melee = pcall(function() return Osi.GetEquippedItem(caster, "Melee Main Weapon") end)
+        if okM and (melee == nil or melee == "") then
+          result, why = true, "no melee weapon"
+        else
+          why = "a melee weapon too, archetype " .. (arche ~= "" and arche or "unknown")
+        end
+      end
+    end
+    log(string.format("  ARCHER: %s %s — %s", caster:sub(1, 30), result and "fights at range" or "fights in melee", why))
+  end
+  LOSCache[key] = result
+  return result
 end
 
 local SpellPropertiesCache = {}
@@ -1293,33 +1718,60 @@ local function GetSpellProperties(spellId, casterId)
     -- they can't use the shared spellId-only cache below — resolve and return early instead.
     local slBasic = string.lower(spellId or "")
     if BASIC_WEAPON_ATTACK_SPELLS[slBasic] and casterId then
-        local weaponInfo = Skynet_GetCasterWeaponRangeInfo(casterId)
-        if weaponInfo then
-            local stats = safeCall(Ext.Stats.Get, spellId)
-            local props = {
-                id = spellId,
-                spellType = stats and tostring(stats.SpellType or ""):lower() or "target",
-                range = weaponInfo.isRanged and "rangedweapon" or "meleeweapon",
-                targetRadius = 1.5,
-                areaRadius = 0,
-                useCosts = stats and tostring(stats.UseCosts or "") or "",
-                spellSchool = "",
-                verbalIntent = stats and tostring(stats.VerbalIntent or "") or "",
-                spellFlags = {},
-                isRanged = weaponInfo.isRanged,
-                isMelee = weaponInfo.isMelee,
-                isAoE = false,
-                canTargetObjects = false,
-                canTargetTerrain = false,
-                ignoresVisionBlock = false,
-                isConcentration = false,
-                isSelfDamageAoE = false,
-                rangeMeters = weaponInfo.rangeMeters,
-            }
-            return props
+        -- PASS #102: the main-hand / off-hand attack is the melee weapon's (Projectile_MainHandAttack is the bow's,
+        -- #101), so it reaches as far as the melee weapon, edge to edge (touch: Skynet_SpellReach adds both bodies)
+        local stats = safeCall(Ext.Stats.Get, spellId)
+        local props = {
+            id = spellId,
+            spellType = stats and tostring(stats.SpellType or ""):lower() or "target",
+            range = "meleeweapon",
+            targetRadius = 1.5,
+            areaRadius = 0,
+            useCosts = stats and tostring(stats.UseCosts or "") or "",
+            spellSchool = "",
+            verbalIntent = stats and tostring(stats.VerbalIntent or "") or "",
+            spellFlags = {},
+            isRanged = false,
+            isMelee = true,
+            touch = true,
+            reachKind = "melee",
+            isAoE = false,
+            canTargetObjects = false,
+            canTargetTerrain = false,
+            ignoresVisionBlock = false,
+            isConcentration = false,
+            isSelfDamageAoE = false,
+            rangeMeters = (Skynet_MeleeWeaponReach and Skynet_MeleeWeaponReach(casterId)) or 1.5,
+        }
+        return props
+    end
+
+    -- PASS #101: a bow / crossbow shot reaches as far as the caster's ranged weapon (Skynet_RangedWeaponInfo above);
+    -- 18 m when no caster is given or the weapon can't be read, nothing when the ranged slot is empty.
+    -- casterId == false asks for the spell's own data (no weapon), which this block itself uses.
+    if casterId ~= false and Skynet_RangedWeaponSpell and Skynet_RangedWeaponSpell(spellId) then
+        local base = GetSpellProperties(spellId, false)
+        if not base then return nil end
+        local copy = {}
+        for k, v in pairs(base) do copy[k] = v end
+        copy.range, copy.isRanged, copy.isMelee, copy.rangeMeters = "rangedweapon", true, false, 18
+        if casterId then
+            local info = Skynet_RangedWeaponInfo(casterId)
+            -- PASS #102: an empty ranged slot is no ranged attack (it made everyone with the generic shot in the
+            -- spell book a "ranged character", see Skynet_GetCasterWeaponRangeInfo)
+            if info == nil then copy.rangeMeters, copy.isRanged = 0, false elseif info then copy.rangeMeters = info.reach end
         end
-        -- weaponInfo unresolved (API unavailable on this SE build) — fall through to the
-        -- normal static-stat path below exactly as before pass #20.
+        return copy
+    end
+
+    -- PASS #102: a weapon strike (TargetRadius MeleeMainWeaponRange) reaches as far as the caster's melee weapon
+    if casterId and Skynet_MeleeWeaponSpell and Skynet_MeleeWeaponSpell(spellId) then
+        local base = GetSpellProperties(spellId, false)
+        if not base then return nil end
+        local copy = {}
+        for k, v in pairs(base) do copy[k] = v end
+        copy.rangeMeters = (Skynet_MeleeWeaponReach and Skynet_MeleeWeaponReach(casterId)) or base.rangeMeters
+        return copy
     end
 
     if SpellPropertiesCache[spellId] then return SpellPropertiesCache[spellId] end
@@ -1390,7 +1842,23 @@ local function GetSpellProperties(spellId, casterId)
     end
 
     -- Parse range to number (meters)
-    local rangeNum = tonumber(props.range:match("(%d+)")) or 0
+    -- PASS #102: the reach is the spell's TargetRadius (see the PASS #102 block above GetSpellProperties); Range is only
+    -- filled for cones and zones. The old fallbacks below stay for a spell whose data says nothing.
+    local rangeNum = tonumber(props.range:match("(%d+%.?%d*)")) or 0
+    local trText = tostring(stats.TargetRadius or "")
+    local trLower = string.lower(trText)
+    local trNum = tonumber(trText)
+    if props.spellType == "zone" or props.spellType == "cone" then
+        -- a cone / zone: its Range, as before
+    elseif trLower:find("melee", 1, true) and trLower:find("weaponrange", 1, true) then
+        rangeNum, props.isMelee, props.reachKind = 1.5, true, "melee"
+    elseif trLower:find("ranged", 1, true) and trLower:find("weaponrange", 1, true) then
+        rangeNum, props.isRanged, props.reachKind = 18, true, "ranged"
+    elseif props.spellType == "shout" then
+        if props.areaRadius > 0 then rangeNum = props.areaRadius end   -- no area: it works on its caster (old default)
+    elseif trNum and trNum > 0 then
+        rangeNum = trNum
+    end
     if rangeNum == 0 then
         if props.isMelee then rangeNum = 1.5
         elseif props.isRanged then rangeNum = 18
@@ -1411,6 +1879,11 @@ local function GetSpellProperties(spellId, casterId)
         end
     end
     props.rangeMeters = rangeNum
+    -- PASS #102: an aimed spell reaching 3 m or less, or a weapon strike, touches: measured edge to edge, and it reaches
+    -- a foe the caster can walk up to this turn (IsTargetReachable)
+    local aimed = (Skynet_AimedSpellTypes and Skynet_AimedSpellTypes[props.spellType]) or props.spellType == "target"
+    props.touch = props.reachKind == "melee" or (aimed and rangeNum > 0 and rangeNum <= ((SkynetReach and SkynetReach.TOUCH_MAX) or 3)) or false
+    if props.touch then props.isMelee = true end
 
     SpellPropertiesCache[spellId] = props
     return props
@@ -1431,7 +1904,7 @@ local function CheckLineOfSight(casterId, targetId)
 end
 
 -- Get distance between two characters - uses Ext.Entity.Get for positions
-local function GetDistanceBetween(charId1, charId2)
+function GetDistanceBetween(charId1, charId2)   -- assigns the local declared before Skynet_GetKnownCombatants (PASS #69)
     local r1 = resolveUuid(charId1)
     local r2 = resolveUuid(charId2)
     if r1 == "" or r2 == "" then return 999 end
@@ -1705,19 +2178,31 @@ local function IsTargetReachable(casterId, targetId, spellId)
     if Skynet_IsTargetUndetected(targetId) then return false, "target_undetected" end
 
     -- Check line of sight (unless spell ignores it)
-    if not props.ignoresVisionBlock then
-        local hasLOS = CheckLineOfSight(casterId, targetId)
-        if not hasLOS then return false, "no_line_of_sight" end
-    end
+    local hasLOS = props.ignoresVisionBlock or CheckLineOfSight(casterId, targetId)
 
     -- Check distance vs spell range
+    -- PASS #102: the reach is the spell's own (GetSpellProperties), a touch spell's measured edge to edge. A touch
+    -- spell / weapon strike also reaches a foe the caster can walk up to this turn ("walk": Skynet_WalkInReach), and
+    -- Skynet walks there itself right before the cast (Skynet_WalkUpBeforeCast). Once a walk is queued this turn the
+    -- distance is measured from where it ends (Skynet_MoveToPosition), and next to the foe it will see it.
     local dist = GetDistanceBetween(casterId, targetId)
-    if dist > props.rangeMeters then
+    local reach = (Skynet_SpellReach and Skynet_SpellReach(props, casterId, targetId)) or props.rangeMeters
+    if props.touch then
+        local pc = PositionCache[casterResolved]
+        if dist <= reach and (hasLOS or (pc and pc.planned)) then return true, "reachable" end
+        if Skynet_WalkInReach and Skynet_WalkInReach(casterId, targetId, spellId, props, dist, reach) then
+            return true, "walk"
+        end
+        if not hasLOS then return false, "no_line_of_sight" end
+        return false, "out_of_range"
+    end
+    if not hasLOS then return false, "no_line_of_sight" end
+    if dist > reach then
         -- High-ground fallback: for ranged spells, use horizontal distance
         -- (vertical drop is traversable by firing arc)
-        if props.rangeMeters > 0 and not props.isMelee then
+        if reach > 0 and not props.isMelee then
             local hDist = GetHorizontalDistance(casterId, targetId)
-            if hDist > props.rangeMeters then return false, "out_of_range" end
+            if hDist > reach then return false, "out_of_range" end
         else
             return false, "out_of_range"
         end
@@ -2152,6 +2637,169 @@ function Skynet_HasControlAdvantageStatus(uuid)
     return false
 end
 
+-- ==================== PASS #98: COMMANDER ZHALK ONLY FIGHTS WHO IS RIGHT NEXT TO HIM ====================
+-- Nautiloid helm, 2026-12-05: Skynet had Commander Zhalk (S_TUT_Helm_Devil_005) sing Luring Song and then queue both
+-- claw attacks on the player's character, who died. User: "he should not attack the party members unless they get
+-- within 3m of him. Like this is just a balance thing ... any party, generally speaking, is not supposed to be able to
+-- take him ... he used luring song, which is good ... he should only be focusing on who's directly close to him, like
+-- the mind flayer he was attacking ... This is just specific to him." So, for the characters in SkynetLeash.LIST:
+--   * a party member (or a party summon) farther than the leash (3 m, centre to centre, measured when Skynet plans
+--     the turn) is not a valid target: IsValidTarget says no, so no attack, extra attack, walk or run goes for them;
+--     everyone else (the mind flayer, the intellect devourers...) is fought as before;
+--   * at the three cast chokepoints (Skynet_LeashCastBlocks): a hostile cast aimed at such a party member is refused,
+--     and so is a damaging area attack (Hellflame's 6 m strip, a cone, a blast radius) that would catch one. A shout
+--     that does no damage - Luring Song - is fine (it lures them closer; the user wants it);
+--   * the base game AI never gets his turn (Skynet_KeepsWholeTurn): it doesn't know the rule. With nothing he may
+--     fight, Skynet ends his turn itself; its fallback walk only goes toward a foe he may fight.
+--   * User, same day: "if he kills the mindflayer he is fighting in that fight initially Skynet can drop the 3m rule".
+--     Once that mind flayer (S_TUT_Helm_MindFlayer, `untilDead`) is dead, the leash is off: he fights anyone, and the
+--     base game AI may play him again (`LEASH OFF:` is logged once).
+SkynetLeash = SkynetLeash or {}
+SkynetLeash.LIST = {
+  ["ed103005-fd71-457d-ae6c-39654bbd8f2e"] = { m = 3.0, name = "Commander Zhalk",   -- S_TUT_Helm_Devil_005
+    untilDead = "22a400ec-5f01-4659-82e1-aed0b203c846", untilName = "the mind flayer he fights at the helm" },
+}
+SkynetLeash.PAD = 0.6   -- half a body's width, for who an area attack would catch
+
+-- the leash entry of `uuid`, or nil (none, or the leash is off: the one he was fighting is dead)
+function SkynetLeash.of(uuid)
+  local s = string.lower(tostring(uuid or ""))
+  if s == "" then return nil end
+  local L = SkynetLeash.LIST[s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$") or s]
+  if L and L.untilDead then
+    local ok, dead = pcall(function() return Osi.IsDead(L.untilDead) end)
+    if ok and dead == 1 then
+      if not L.offLogged then
+        L.offLogged = true
+        log("  LEASH OFF: " .. tostring(L.untilName) .. " is dead — " .. L.name .. " may fight anyone now")
+      end
+      return nil
+    end
+    L.offLogged = nil
+  end
+  return L
+end
+
+-- a party member or one of the party's summons
+function SkynetLeash.isParty(t)
+  local s = tostring(t or "")
+  if s == "" then return false end
+  local ok, inParty = pcall(function() return Osi.IsPartyMember(s, 1) end)
+  if ok and inParty == 1 then return true end
+  return IsPlayerCharacterSafe(s) and true or false
+end
+
+-- why `caster` may not fight `target` (a party member beyond its leash), or nil
+function Skynet_LeashBlocks(caster, target)
+  local L = SkynetLeash.of(caster)
+  if not L then return nil end
+  local t = tostring(target or "")
+  if t == "" or resolveUuid(t) == resolveUuid(caster) or not SkynetLeash.isParty(t) then return nil end
+  local d = GetDistanceBetween(caster, t)
+  if type(d) == "number" and d <= L.m then return nil end
+  return string.format("%s only fights party members within %.0f m (%s is %s away)", L.name, L.m, t:sub(1, 30),
+    (type(d) == "number" and d < 900) and string.format("%.1f m", d) or "an unknown distance")
+end
+
+function SkynetLeash.pos(id)   -- (x, z) or nil
+  local ok, x, _, z = pcall(function() return Osi.GetPosition(id) end)
+  if ok and type(x) == "number" and type(z) == "number" then return x, z end
+  return nil
+end
+
+-- the first party member beyond the leash a damaging area attack would catch, and its distance; nil when none
+function SkynetLeash.caught(caster, spellId, target, x, z)
+  local L = SkynetLeash.of(caster)
+  if not L then return nil end
+  local okS, st = pcall(function() return Ext.Stats.Get(spellId) end)
+  if not okS or st == nil then return nil end
+  local function num(f) local ok, v = pcall(function() return st[f] end) return ok and tonumber(v) or nil end
+  local function str(f) local ok, v = pcall(function() return st[f] end) return ok and string.lower(tostring(v or "")) or "" end
+  local stype, shape = str("SpellType"), str("Shape")
+  local radius, range = num("AreaRadius") or 0, num("Range") or 0
+  local zone = stype == "zone" or stype == "cone"
+  if not zone and radius <= 0 then return nil end   -- one target only: the aimed-at check covers it
+  local cx, cz = SkynetLeash.pos(caster)
+  if not cx then return nil end
+  local ax, az = x, z
+  if target and target ~= "" and resolveUuid(target) ~= resolveUuid(caster) then ax, az = SkynetLeash.pos(target) end
+  if stype == "shout" then ax, az = cx, cz end
+  if not ax then return nil end
+  local okC, list = pcall(Skynet_GetKnownCombatants, caster)
+  for _, c in ipairs(okC and list or {}) do
+    local u = safeStr(c)
+    local okD, dead = pcall(function() return Osi.IsDead(u) end)
+    if u ~= "" and not (okD and dead == 1) and Skynet_LeashBlocks(caster, u) then
+      local px, pz = SkynetLeash.pos(u)
+      local hit = false
+      if px and zone then
+        local dx, dz = ax - cx, az - cz
+        local len = math.sqrt(dx * dx + dz * dz)
+        local vx, vz = px - cx, pz - cz
+        local vd = math.sqrt(vx * vx + vz * vz)
+        if len < 0.01 then
+          hit = vd <= range + SkynetLeash.PAD   -- no direction known: anyone in reach of it counts
+        elseif shape == "cone" or stype == "cone" then
+          local cosA = (vx * dx + vz * dz) / (math.max(vd, 0.01) * len)
+          local half = math.rad((num("Angle") or 60) / 2)
+          hit = vd <= range + SkynetLeash.PAD and (vd < SkynetLeash.PAD or cosA >= math.cos(half))
+        else   -- a strip ("Square"): Range long, Base wide, in front of the caster
+          local along = (vx * dx + vz * dz) / len
+          local across = math.abs(vx * dz - vz * dx) / len
+          hit = along >= -SkynetLeash.PAD and along <= range + SkynetLeash.PAD
+            and across <= (num("Base") or 2) / 2 + SkynetLeash.PAD
+        end
+      elseif px then
+        hit = math.sqrt((px - ax) ^ 2 + (pz - az) ^ 2) <= radius + SkynetLeash.PAD
+      end
+      if hit then return u, GetDistanceBetween(caster, u) end
+    end
+  end
+  return nil
+end
+
+-- Chokepoint gate (Skynet_ExecuteUseSpell / Skynet_UseSpellOnTarget / Skynet_ExecuteActionOnPosition).
+function Skynet_LeashCastBlocks(caster, spellId, target, x, z)
+  local L = SkynetLeash.of(caster)
+  if not L then return false end
+  local rd = SkynetSpells and SkynetSpells.read and SkynetSpells.read(spellId)
+  local role = rd and rd.ok and rd.role or "unknown"
+  local dmg = rd and rd.ok and (rd.dmg or 0) or 0
+  if role == "heal" or role == "buff" or role == "selfbuff" or role == "move" or role == "summon" then return false end
+  if rd and rd.ok and rd.spellType == "shout" and dmg <= 0 then return false end   -- Luring Song: the user wants it
+  local why
+  if target and target ~= "" then why = Skynet_LeashBlocks(caster, target) end
+  if not why and (dmg > 0 or role == "attack") then
+    local okC, who, d = pcall(SkynetLeash.caught, caster, spellId, target, x, z)
+    if okC and who then
+      why = string.format("its area would catch %s, %s away (%s only fights party members within %.0f m)",
+        tostring(who):sub(1, 30), type(d) == "number" and string.format("%.1f m", d) or "?", L.name, L.m)
+    end
+  end
+  if not why then return false end
+  log("  LEASH BLOCKED: " .. tostring(spellId) .. " — " .. why)
+  return true
+end
+
+-- one line per turn: which party members he may fight now
+function SkynetLeash.turnLog(enemyId, alive, downed)
+  local L = SkynetLeash.of(enemyId)
+  if not L then return end
+  local parts = {}
+  for _, list in ipairs({ alive or {}, downed or {} }) do
+    for _, p in ipairs(list) do
+      local u = safeStr(p)
+      if SkynetLeash.isParty(u) then
+        local d = GetDistanceBetween(enemyId, u)
+        parts[#parts + 1] = string.format("%s %s: %s", u:sub(1, 30), (type(d) == "number" and d < 900) and string.format("%.1f m", d) or "?",
+          Skynet_LeashBlocks(enemyId, u) and "no" or "yes")
+      end
+    end
+  end
+  log(string.format("  LEASH: %s fights party members only within %.0f m — %s", L.name, L.m,
+    #parts > 0 and table.concat(parts, "; ") or "no party member in this fight"))
+end
+
 local function IsValidTarget(casterId, targetId)
     if not targetId or targetId == "" then return false end
     local uuid = resolveUuid(targetId)
@@ -2183,6 +2831,8 @@ local function IsValidTarget(casterId, targetId)
     -- Must not be an ally of the caster
     local allyOk, isAlly = pcall(function() return Osi.IsAlly(uuid, casterUuid) end)
     if allyOk and isAlly == 1 then return false end
+    -- PASS #98: Commander Zhalk only fights party members within 3 m of him (see SkynetLeash)
+    if Skynet_LeashBlocks and Skynet_LeashBlocks(casterId, uuid) then return false end
     return true
 end
 
@@ -2284,7 +2934,7 @@ end
 -- Check if a UUID is an actual enemy (hostile to all players)
 -- FactionCache defined at top of file for visibility
 
-local function IsActualEnemy(uuid)
+function IsActualEnemy(uuid)   -- assigns the local declared before Skynet_GetKnownCombatants (PASS #69)
     if not uuid or uuid == "" then return false end
     local rs = tostring(uuid)
     -- Check cache first (skip "other" so fallback can run). PASS #26: a cached "enemy" result
@@ -2465,6 +3115,12 @@ local function GetOpportunityAttackThreat(enemyId, partyMemberId)
         hitChance = hitChance * 0.5
     elseif enemyAC >= 15 then
         hitChance = hitChance * 0.75
+    end
+
+    -- PASS #83: no reaction left = no opportunity attack (every enemy); a smart enemy also weighs the foe's habit
+    if SkynetReact and SkynetReact.oaFactor then
+        local fOk, f = pcall(SkynetReact.oaFactor, enemyId, partyMemberId)
+        if fOk and type(f) == "number" then hitChance = math.min(1, hitChance * f) end
     end
 
     return hitChance
@@ -2836,6 +3492,10 @@ local function PickBestTarget(casterId, spellId, players, summonPairs)
                 elseif props.isRanged then
                     targetScore = 100 - (dist * 0.5)
                 end
+                -- PASS #101: TrueRange - past the weapon's normal range the shot has disadvantage; a foe inside it first
+                if props.isRanged and Skynet_LongRangeShot and Skynet_LongRangeShot(casterId, spellId, dist) then
+                    targetScore = targetScore - 25
+                end
 
                 if props.isAoE then
                     local nearbyCount = 0
@@ -2989,6 +3649,11 @@ local function PickBestTarget(casterId, spellId, players, summonPairs)
                 if adaptiveBonus > 0 then
                     targetScore = targetScore + adaptiveBonus
                 end
+                -- PASS #83: Shield bait / no attack rolls into a raised Shield (smart casters)
+                if SkynetReact and SkynetReact.targetAdjust then
+                    local taOk, ta = pcall(SkynetReact.targetAdjust, casterId, spellId, pid)
+                    if taOk and type(ta) == "number" then targetScore = targetScore + ta end
+                end
 
                 -- ===== SUMMON-AWARE SCORING =====
                 for _, pair in ipairs(mySummonPairs) do
@@ -3025,6 +3690,11 @@ local function PickBestTarget(casterId, spellId, players, summonPairs)
                     end
                 end
 
+                -- PASS #108: the foe this turn's Heroic Action Surge was spent to finish comes first
+                if Skynet_FinishingBlowBonus then
+                    targetScore = targetScore + Skynet_FinishingBlowBonus(casterId, pid, spellId)
+                end
+
                 if targetScore > bestScore then
                     bestScore = targetScore
                     bestTarget = pid
@@ -3050,7 +3720,8 @@ local function PickBestTarget(casterId, spellId, players, summonPairs)
 
     -- ===== OPPORTUNITY ATTACK AWARENESS =====
     -- If the best target is far away but there's an adjacent threat, consider staying
-    if bestTarget then
+    -- PASS #108: not when it is the foe the Heroic Action Surge was spent to finish
+    if bestTarget and not (Skynet_IsFinishingBlowFoe and Skynet_IsFinishingBlowFoe(casterId, bestTarget)) then
         local adjacentThreats = GetAdjacentThreats(casterId, players)
         if #adjacentThreats > 0 then
             local bestDist = GetDistanceBetween(casterId, bestTarget)
@@ -3153,7 +3824,7 @@ end
 
 -- ==================== OPPORTUNITY ATTACK AWARENESS ====================
 
-local function IsActualAlly(uuid)
+function IsActualAlly(uuid)   -- assigns the local declared before Skynet_GetKnownCombatants (PASS #69)
     if not uuid or uuid == "" then return false end
     if IsPlayerCharacterSafe(uuid) then return false end
     local rs = tostring(uuid)
@@ -3542,23 +4213,34 @@ local function GetBattlefieldContext()
 end
 
 -- Get the list of spells the enemy actually has right now (from Combat Extender + base)
--- Capped at 20 to prevent lag from NPCs with excessive spells (e.g. 85+ from mod combinations)
+-- PASS #95: every spell, up to the MCM ceiling "Spells Skynet weighs per character" (was: the best 20)
 -- All caches (AvailableSpellsCache, PositionCache, LOSCache, etc.) defined at top of file
+
+-- PASS #95 (user, 2026-12-05: "Wouldn't it be better to weigh every spell not just the first 20?", and the Passive
+-- Cap "was due to optimisations I don't need anymore, so it can be removed completely"): the list Skynet weighs held
+-- the best 20 spells (or the Passive Cap's number, for a creature with that many passives) - in the Grove raid Wyll
+-- weighed 26 of his 34 spells and Zevlor 23 of 59 (weapon attacks and movement actions always go in on top). Now
+-- every spell is weighed, up to Settings.SpellsWeighed (MCM slider, default 60, 0 = no ceiling), which only very big
+-- modded spell books reach; Skynet_OrderSpellList puts weapon attacks, then attack and control spells first, so a
+-- ceiling cuts the least useful ones. Each spell weighed costs about 3 ms every time Skynet picks an action.
+-- Read from MCM live (the load-time read below often runs before MCM is ready), so a change applies to the next
+-- spell list built (lists are rebuilt every round).
+function Skynet_SpellsWeighedCap()
+    local n
+    pcall(function() n = Mods.BG3MCM.MCMAPI:GetSettingValue("SpellsWeighed", "e883778e-f8ae-9d7c-aa01-e738c7fb1040") end)
+    n = tonumber(n)
+    if n == nil then n = tonumber(Settings and Settings.SpellsWeighed) end
+    if n == nil then n = 60 end
+    if n <= 0 then return math.huge end
+    return math.max(1, math.floor(n))
+end
 
 local function GetEnemyAvailableSpells(enemyId)
     local resolved = getEntityUuid(enemyId)
     if AvailableSpellsCache[resolved] then return AvailableSpellsCache[resolved] end
     local e = safeCall(Ext.Entity.Get, resolved)
     if not e or not e.SpellBook or not e.SpellBook.Spells then return {} end
-    -- Passive capping: limit spell count based on passive count (same place as spell list capping)
-    local passiveCap = Settings.EnablePassiveCapping
-    local maxSpells = 20
-    if passiveCap and passiveCap > 0 and e.PassiveContainer and e.PassiveContainer.Passives then
-        local passiveCount = #e.PassiveContainer.Passives
-        if passiveCount >= passiveCap then
-            maxSpells = passiveCap
-        end
-    end
+    local maxSpells = Skynet_SpellsWeighedCap()   -- PASS #95 (was 20 / the Passive Cap)
     local book = {}
     for _, sp in ipairs(e.SpellBook.Spells) do
         if sp.Id and sp.Id.OriginatorPrototype then
@@ -3568,7 +4250,14 @@ local function GetEnemyAvailableSpells(enemyId)
             -- action — a hostile summon voluntarily unsummoning itself mid-fight is always
             -- wrong. Filtered here so it's excluded from every downstream picking path
             -- (minion fast path and the full scoring pipeline alike), not just one of them.
-            if not string.lower(spellId):find("dismiss") then
+            -- PASS #80: and no rope spell except Tie Up (see Skynet_RopeSpellKind)
+            -- PASS #84: tie-ups (and Target_Grapple while carrying Gray's rope) are left to the tie-up planner
+            -- Grab Rope and Drag the Bound are Skynet_TryHaul, not a scored attack.
+            local ropeKind = Skynet_RopeSpellKind and Skynet_RopeSpellKind(spellId)
+            local plannerOnly = SkynetTie and (ropeKind == "planner" or ropeKind == "tieup"
+              or (string.lower(spellId) == "target_grapple" and SkynetTie.hasGrayRope(enemyId)))
+            if not string.lower(spellId):find("dismiss")
+               and ropeKind ~= "blocked" and ropeKind ~= "drag" and ropeKind ~= "grab" and not plannerOnly then
                 book[#book + 1] = spellId
             end
         end
@@ -4218,7 +4907,8 @@ local function ScoreSpellForEnemy(spellId, enemySnap, playerParty, battlefield, 
                 shouldLeadIn = Skynet_ShouldGrappleBeforeTieUp(enemySnap.uuid)
             end
         end
-        if shouldLeadIn then
+        -- PASS #80: a grapple no longer sets up a tie-up (Tie Up needs a prone/asleep/unconscious/downed target)
+        if false and shouldLeadIn then
             local ropeOk2, ropeItem2 = pcall(function() return Osi.GetItemByTagInInventory("OBJ_Rope_Pier", enemySnap.uuid) end)
             if ropeOk2 and ropeItem2 ~= nil and ropeItem2 ~= "" then
                 score = score + 10
@@ -4407,7 +5097,9 @@ local function ScoreSpellForEnemy(spellId, enemySnap, playerParty, battlefield, 
         end
 
         -- Melee penalty if target is far away
-        if props.isMelee and bestReachableDist > 3 then
+        -- PASS #102: a melee spell only counts as reaching a foe it can walk up to this turn (IsTargetReachable), so one
+        -- that reaches is not penalized for the walk (strikes were never flagged melee before, so this never applied)
+        if props.isMelee and not anyReachable then
             score = score - 15 -- can't reach with melee
         end
 
@@ -4453,6 +5145,12 @@ local function ScoreSpellForEnemy(spellId, enemySnap, playerParty, battlefield, 
     -- Height advantage: bonus for ranged spells when caster has high ground
     if props and props.isRanged and IsOnHighGround(enemySnap.uuid, nil) then
         score = score + 3
+    end
+
+    -- PASS #83: Counterspell bait (smart casters vs a party member who reliably Counterspells)
+    if SkynetReact and SkynetReact.spellAdjust and enemySnap and enemySnap.uuid then
+        local raOk, ra = pcall(SkynetReact.spellAdjust, enemySnap.uuid, spellId, playerParty)
+        if raOk and type(ra) == "number" then score = score + ra end
     end
 
     return math.max(0, score)
@@ -4630,6 +5328,9 @@ function Skynet.ChooseBestAction(enemyId)
     if #available == 0 then
         available = (enemySnap and enemySnap.spells) or {}
     end
+    -- PASS #94: a Jump, or a spell Skynet's own gates refused earlier this turn, is never chosen (every path below:
+    -- minion, reachable, mobility, desperate). See Skynet_NeverChoose.
+    if Skynet_ChoosableSpells then available = Skynet_ChoosableSpells(available) end
     if #available == 0 then
         return nil
     end
@@ -4685,6 +5386,11 @@ function Skynet.ChooseBestAction(enemyId)
             end
 
             targetParty = {}
+            -- PASS #69: for an ALLY of the party (Wyll in the Grove raid, the tieflings) the party is its own side, not
+            -- its targets, and its targets are the party's enemies. Allies never got this far before (their target list
+            -- was always empty, see Skynet_GetKnownCombatants), so this pool used to fold the whole party in for them
+            -- and kept a goblin only if Osi.IsEnemy(goblin, ally) said so.
+            local casterIsAlly = IsActualAlly(enemyId)
             -- PASS #38: only fold a real player-controlled character into THIS caster's own
             -- reachability/mobility-selection pool (Step 1 below, and the "close distance on
             -- nearest reachable player" fallback) if they're actually a combatant in its own
@@ -4698,7 +5404,7 @@ function Skynet.ChooseBestAction(enemyId)
             -- not the later PickBestTarget/Skynet_FindNearestPlayer stage — is what decided a
             -- move toward them was worth making in the first place.
             for uuid, snap in pairs(playerParty) do
-                if Skynet_IsEligibleCombatant(safeStr(uuid), combatantSet) then
+                if not casterIsAlly and Skynet_IsEligibleCombatant(safeStr(uuid), combatantSet) then
                     targetParty[uuid] = snap
                 end
             end
@@ -4706,6 +5412,9 @@ function Skynet.ChooseBestAction(enemyId)
                 local huuid = safeStr(c)
                 if huuid ~= "" and huuid ~= enemyId and not IsPlayerCharacterSafe(huuid) and not targetParty[huuid] then
                     local eOk, isEnemyOfThis = pcall(function() return Osi.IsEnemy(huuid, enemyId) end)
+                    if casterIsAlly and not (eOk and isEnemyOfThis == 1) and IsActualEnemy(huuid) then
+                        eOk, isEnemyOfThis = true, 1
+                    end
                     if eOk and isEnemyOfThis == 1 then
                         local deadOk, isDead = pcall(function() return Osi.IsDead(huuid) end)
                         if not deadOk or isDead ~= 1 then
@@ -4821,6 +5530,20 @@ function Skynet.ChooseBestAction(enemyId)
       if LOSCache["__castThisTurn__" .. spell] then
         goto skynetSkipLimitedSpell
       end
+      -- PASS #87: a once-per-turn spell (Ready Attack, Overwatch...) Skynet already queued this turn
+      if SkynetOncePerTurn and SkynetOncePerTurn.used(enemyId, spell) then
+        goto skynetSkipLimitedSpell
+      end
+      -- PASS #88: Forage; Ready Attack / Overwatch without the weapon they need, or already up
+      if Skynet_UselessActionWhy and Skynet_UselessActionWhy(enemyId, spell) then
+        goto skynetSkipLimitedSpell
+      end
+      -- PASS #92: a heal or buff for allies, or a spell whose target rule only allows allies, is never an attack choice
+      -- (Skynet_PlanSupport casts heals/buffs on allies), and a spell whose spell slot / rage / ki the caster no longer
+      -- has is no choice at all
+      if SkynetSpells and (SkynetSpells.neverOnFoes(spell) or not SkynetSpells.canPay(enemyId, spell)) then
+        goto skynetSkipLimitedSpell
+      end
       do
         local props = GetSpellProperties(spell, enemyId)
         local cat = ClassifySpell(spell)
@@ -4911,7 +5634,20 @@ function Skynet.ChooseBestAction(enemyId)
         local best = nil
         local bestScore = -999
 
+        -- PASS #90 (Grove raid: Wyll, a goblin 3.2 m away and Eldritch Blast in reach, spent his turn on Ready Attack,
+        -- which only fires if someone walks up later - on screen he did nothing): Ready Attack / Overwatch are for when
+        -- no real attack reaches anyone; while one does, they are not the turn's action.
+        local realAttackReaches = false
         for _, spell in ipairs(reachableView) do
+            if not Skynet_IsReadyStance(spell) and not (Skynet_IsAidAction and Skynet_IsAidAction(spell)) then
+                local rc = ClassifySpell(spell)
+                if (rc and rc.damage > 0) or Skynet_IsWeaponAttackSpell(spell) then realAttackReaches = true break end
+            end
+        end
+        for _, spell in ipairs(reachableView) do
+          if realAttackReaches and Skynet_IsReadyStance(spell) then
+            log("  READY STANCE HELD: " .. tostring(spell) .. " — a real attack reaches someone now")
+          else
             local scOk, sc = pcall(ScoreSpellForEnemy, spell, enemySnap or {}, playerParty, battlefield, threats, obstacles, enemyCaps)
             if scOk and sc > bestScore then
                 bestScore = sc
@@ -4921,10 +5657,11 @@ function Skynet.ChooseBestAction(enemyId)
                 and not BASIC_WEAPON_ATTACK_SPELLS[string.lower(tostring(best))] then
                 best = spell -- tie: a basic attack beats an arbitrary first-in-list spell
             end
+          end
         end
 
         if best then
-            local props = GetSpellProperties(best)
+            local props = GetSpellProperties(best, enemyId)   -- PASS #102: this caster's reach (weapon range)
             local rangeInfo = props and string.format("range=%.0fm, type=%s", props.rangeMeters, props.spellType) or "no_data"
             local recMsg = string.format("Skynet recommends for %s: %s (score %.1f) - Context: concentration=%s, stealth=%s, height=%s, obstacles=%d, %s",
                 (enemySnap and enemySnap.name) or "enemy", best, bestScore,
@@ -5060,11 +5797,176 @@ end
 local skynetPulseTimer = nil
 local skynetExecutorInitialized = false
 
+-- PASS #78: never cast a harmful aimed spell on its own caster. Reported on Nexus (Zerogah, Ultra Ancient Mega
+-- Pack+): "Vludtuber cast Dance on itself" (Otto's Irresistible Dance, Target_IrresistibleDance: an aimed, harmful
+-- Control spell). Skynet self-casts whenever Skynet_ExecuteUseSpell gets no target - Self-Prepare buffs, heals,
+-- Disengage, the Phase 1 mobility branch and "NO TARGET ... checking for self-buff", which trusts ClassifySpell's
+-- selfbuff score (VerbalIntent Utility and broad name patterns can give a harmful modded spell one). The chokepoints
+-- now refuse, when the target is nobody or the caster itself, a spell whose TargetConditions say "not Self()", or an
+-- AIMED spell (Target / Projectile / ProjectileStrike / MultiStrike / Rush / Throw) that is harmful (IsHarmful flag,
+-- VerbalIntent Damage/Control/Debuff, or TargetConditions asking for an Enemy()). Self-centred spells (Shouts: Dash,
+-- Rage, Disengage, Spirit Guardians...), zones, walls, cones and teleports are not touched, nor are heals and buffs
+-- aimed at self. Returns a short reason, or nil; cached per spell.
+Skynet_SelfCastCheckCache = Skynet_SelfCastCheckCache or {}
+Skynet_AimedSpellTypes = { target = true, projectile = true, projectilestrike = true, multistrike = true, rush = true, throw = true }
+
+function Skynet_HarmfulOnSelf(spellId)
+  local id = tostring(spellId or "")
+  if id == "" then return nil end
+  local cached = Skynet_SelfCastCheckCache[id]
+  if cached ~= nil then return cached or nil end
+  local why = nil
+  local okS, stats = pcall(Ext.Stats.Get, id)
+  local tc = ""
+  if okS and stats then
+    local okT, v = pcall(function() return stats.TargetConditions end)
+    if okT and v ~= nil then tc = string.lower(tostring(v)) end
+  end
+  local tcNoSpace = tc:gsub("%s+", "")
+  if tc:find("not%s+self%(%)") or tcNoSpace:find("!self%(%)") then
+    why = "it can't target its caster (TargetConditions: not Self())"
+  else
+    local okP, props = pcall(GetSpellProperties, id)
+    if okP and props and Skynet_AimedSpellTypes[props.spellType or ""] then
+      local vi = tostring(props.verbalIntent or "")
+      local wantsEnemy = (tc:find("enemy%(%)") ~= nil) and not tc:find("not%s+enemy%(%)")
+      if props.spellFlags and props.spellFlags["IsHarmful"] then
+        why = "aimed spell flagged IsHarmful"
+      elseif vi == "Damage" or vi == "Control" or vi == "Debuff" then
+        why = "aimed " .. vi .. " spell"
+      elseif wantsEnemy then
+        why = "aimed spell that targets an Enemy()"
+      end
+    end
+  end
+  Skynet_SelfCastCheckCache[id] = why or false
+  return why
+end
+
+function Skynet_SelfCastBlocks(caster, spellId)
+  local why = Skynet_HarmfulOnSelf(spellId)
+  if not why then return false end
+  log("  SELF-CAST BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1,30) .. " — " .. why)
+  return true
+end
+
+-- Movement still left on Skynet's own ledger (its walks do not spend the engine bar). Nil when this
+-- character has no ledger, so a player cast is not given one.
+function Skynet_DragMovementLeft(uuid)
+  if not SkynetMove or not SkynetMove.ledger then return nil end
+  local L = SkynetMove.ledger[resolveUuid(uuid)]
+  if not L then return nil end
+  return (L.base or 0) + (L.bonus or 0) - (L.spent or 0) - (L.pending or 0)
+end
+
+function Skynet_NoteDragMovement(uuid, cost)
+  if not SkynetMove or not SkynetMove.ledger or type(cost) ~= "number" or cost <= 0 then return end
+  local L = SkynetMove.ledger[resolveUuid(uuid)]
+  if not L then return end
+  L.spent = (L.spent or 0) + cost
+end
+
+-- Rope spells. Tie Up is the prone-only spell for anyone carrying rope. Grab Rope and Drag the
+-- Bound are a pair: walk up and take the rope, then haul them only while still on its free length.
+-- Grab Rope is a bonus action for someone who did not tie them. The creature who did
+-- the tying is already holding the rope. Drag the Bound is an action. Skynet_TryHaul
+-- runs the rope out and then drags. Feather Fall and Scale Heights
+-- are gone. The ambusher/bandit tie-ups are cast by the Rest System, never by Skynet. Wriggle
+-- Free stays allowed. Gray's Bondage tie-ups are planner-only.
+function Skynet_RopeSpellKind(spellId)
+  local s = string.lower(tostring(spellId or ""))
+  if s:find("^gba_target_random") then return "planner" end   -- PASS #84: Gray's Bondage tie-ups (planner only)
+  if not (s:find("apcs_rope", 1, true) or s:find("apcs_bandit_rope", 1, true)) then return nil end
+  if s:find("wrigglefree", 1, true) then return nil end
+  if s == "target_apcs_rope_tieup" then return "tieup" end
+  if s == "target_apcs_rope_pulltosafety" then return "drag" end
+  if s == "target_apcs_rope_grabrope" then return "grab" end
+  return "blocked"
+end
+
+-- Tie Up's TargetConditions, checked by Skynet because its casts are forced. Returns true or false, reason.
+function Skynet_RopeTieUpTargetOk(target)
+  local t = resolveUuid(target)
+  if t == "" then return false, "no target" end
+  local okP, inParty = pcall(function() return Osi.IsPartyMember(t, 1) end)
+  if not (okP and inParty == 1) then return false, "not a party member" end
+  local okD, dead = pcall(function() return Osi.IsDead(t) end)
+  if okD and dead == 1 then return false, "dead" end
+  local okT, tied = pcall(function() return Osi.HasActiveStatus(t, "apcs_ROPE_TIED_UP") end)
+  if okT and tied == 1 then return false, "already tied up" end
+  -- PASS #84: tied up by Gray's Bondage counts too
+  if SkynetTie and SkynetTie.tied and SkynetTie.tied(t) then return false, "already tied up (" .. tostring(SkynetTie.tied(t)) .. ")" end
+  for _, g in ipairs({ "SG_Prone", "SG_Sleeping", "SG_Unconscious" }) do
+    local okG, has = pcall(function() return Osi.HasActiveStatusWithGroup(t, g) end)
+    if okG and has == 1 then return true end
+  end
+  local okDn, downed = pcall(function() return Osi.HasActiveStatus(t, "DOWNED") end)
+  if okDn and downed == 1 then return true end
+  return false, "not prone, asleep, unconscious or downed"
+end
+
+-- Chokepoint gate (Skynet_ExecuteUseSpell / Skynet_UseSpellOnTarget / Skynet_ExecuteActionOnPosition).
+function Skynet_RopeSpellBlocks(caster, spellId, target)
+  local kind = Skynet_RopeSpellKind(spellId)
+  -- PASS #84: a grapple by an enemy carrying Gray's rope starts Gray's Bondage's tie-up, so it is the planner's call
+  if not kind and SkynetTie and not SkynetTie.casting and string.lower(tostring(spellId or "")) == "target_grapple"
+     and SkynetTie.hasGrayRope(caster) then
+    log("  ROPE SPELL BLOCKED: Target_Grapple for " .. tostring(caster):sub(1,30) .. " — with rope in hand a grapple starts a tie-up; only the tie-up planner decides that")
+    return true
+  end
+  if not kind then return false end
+  local why
+  if kind == "drag" or kind == "grab" then
+    if SkynetRopeCasting == true then return false end
+    why = "Grab Rope and Drag the Bound are taken from beside the victim, then only along the free rope"
+  elseif (kind == "planner" or kind == "tieup") and SkynetTie and not SkynetTie.casting then   -- PASS #84
+    why = "tie-ups are cast only by Skynet's tie-up planner"
+  elseif kind == "planner" then
+    return false
+  elseif kind == "blocked" then
+    why = "enemies only use the Rest System's rope for Tie Up"
+  else
+    local ok, reason = Skynet_RopeTieUpTargetOk(target)
+    if ok then return false end
+    why = "Tie Up needs a party member who is prone, asleep, unconscious or downed (" .. tostring(reason) .. ")"
+  end
+  log("  ROPE SPELL BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1,30) .. " — " .. why)
+  return true
+end
+
+-- PASS #76: a surprised creature can't act or move. Reported on Nexus (Zerogah, with Sensible Ambushing): "Therius
+-- used Action Surge while surprised". Skynet's casts are forced, so the engine never re-checks SURPRISED; until now
+-- only onTurnStarted and the top of Skynet_AITurn looked at it. Now every chokepoint (Skynet_ExecuteUseSpell,
+-- Skynet_UseSpellOnTarget, Skynet_ExecuteActionOnPosition) and Skynet_MoveToPosition refuse while it is on. The
+-- other half (SURPRISED landing AFTER Skynet queued the turn) is SkynetFC.surprised, below.
+function Skynet_SurpriseBlocks(caster, what)
+  if caster == nil or caster == "" then return false end
+  if not IsSurprised(caster) then return false end
+  log("  SURPRISED BLOCKED: " .. tostring(what) .. " for " .. tostring(caster):sub(1,30) .. " — a surprised creature can't act or move this turn")
+  return true
+end
+
+-- PASS #92: forced casts don't check spell slots or class resources (rage, ki...); Skynet does, at every chokepoint
+-- (SkynetSpells.canPay: blocks only when the caster has that kind of resource and not enough of it).
+function Skynet_ResourceBlocks(caster, spellId)
+  if not SkynetSpells or not caster or caster == "" then return false end
+  local ok, why = SkynetSpells.canPay(caster, spellId)
+  if ok then return false end
+  log("  RESOURCE BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1, 30) .. " — " .. tostring(why))
+  return true
+end
+
 local function Skynet_ExecuteUseSpell(caster, spellId, target)
   if not caster or caster == "" or not spellId or spellId == "" then return false, "invalid_args" end
+  if Skynet_SurpriseBlocks and Skynet_SurpriseBlocks(caster, spellId) then return false, "surprised" end   -- PASS #76
   if target and target ~= "" then
     return Skynet_UseSpellOnTarget(caster, target, spellId)
   end
+  if Skynet_JumpBlocks and Skynet_JumpBlocks(caster, spellId) then return false, "never_jump" end   -- PASS #94
+  if SkynetSong and SkynetSong.blocks(caster, spellId) then return false, "song_unheard" end   -- PASS #109
+  if SkynetOncePerTurn and SkynetOncePerTurn.blocks(caster, spellId) then return false, "once_per_turn" end   -- PASS #87
+  if Skynet_UselessActionBlocks and Skynet_UselessActionBlocks(caster, spellId) then return false, "useless_action" end   -- PASS #88
+  if Skynet_ResourceBlocks and Skynet_ResourceBlocks(caster, spellId) then return false, "no_resource" end   -- PASS #92
   -- PASS #59: Dip needs a surface/object target; without one it is never cast.
   if Skynet_IsDipSpell and Skynet_IsDipSpell(spellId) then
     log("  DIP BLOCKED: " .. tostring(caster):sub(1,30) .. " — Dip needs a surface or burning object to dip into")
@@ -5078,12 +5980,17 @@ local function Skynet_ExecuteUseSpell(caster, spellId, target)
       return false, "situation_gate"
     end
   end
+  -- PASS #78: a harmful aimed spell is never cast on its own caster
+  if Skynet_SelfCastBlocks and Skynet_SelfCastBlocks(caster, spellId) then return false, "harmful_on_self" end
+  if Skynet_RopeSpellBlocks and Skynet_RopeSpellBlocks(caster, spellId, nil) then return false, "rope_spell" end   -- PASS #80
+  if Skynet_LeashCastBlocks and Skynet_LeashCastBlocks(caster, spellId, nil) then return false, "leash" end   -- PASS #98
   -- Self-cast / no target
   local ok, err = pcall(function()
     Osi.UseSpell(caster, spellId, caster)
   end)
   if ok then
     if SkynetGates then SkynetGates.noteQueued(caster, nil, spellId) end
+    if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end   -- PASS #87
     if Skynet_TurnQueued then Skynet_TurnQueued[resolveUuid(caster)] = true end   -- PASS #60
     -- PASS #64: a Dash Skynet queued adds one more "speed" of movement to this turn's ledger.
     if SkynetMove and string.lower(tostring(spellId)):find("dash", 1, true) then SkynetMove.noteDash(caster) end
@@ -5097,6 +6004,17 @@ local function Skynet_UseSpellOnTarget(caster, target, spellId)
   if not caster or caster == "" or not target or target == "" or not spellId or spellId == "" then
     return false, "invalid_args"
   end
+  if Skynet_SurpriseBlocks and Skynet_SurpriseBlocks(caster, spellId) then return false, "surprised" end   -- PASS #76
+  if Skynet_JumpBlocks and Skynet_JumpBlocks(caster, spellId) then return false, "never_jump" end   -- PASS #94
+  if SkynetSong and SkynetSong.blocks(caster, spellId) then return false, "song_unheard" end   -- PASS #109
+  -- PASS #78: aimed at the caster itself -> same rule as a no-target self-cast
+  if resolveUuid(target) == resolveUuid(caster) and Skynet_SelfCastBlocks and Skynet_SelfCastBlocks(caster, spellId) then
+    return false, "harmful_on_self"
+  end
+  if Skynet_RopeSpellBlocks and Skynet_RopeSpellBlocks(caster, spellId, target) then return false, "rope_spell" end   -- PASS #80
+  if SkynetOncePerTurn and SkynetOncePerTurn.blocks(caster, spellId) then return false, "once_per_turn" end   -- PASS #87
+  if Skynet_UselessActionBlocks and Skynet_UselessActionBlocks(caster, spellId) then return false, "useless_action" end   -- PASS #88
+  if Skynet_ResourceBlocks and Skynet_ResourceBlocks(caster, spellId) then return false, "no_resource" end   -- PASS #92
   -- PASS #55: final chokepoint. Every cast below is FORCED (NRD_RequestUseSpellsOnTarget /
   -- RequestUseSpellsOnTarget / UseSpell) — the engine does not re-check whether the caster
   -- can actually perceive the target, so unlike vanilla AI, a scripted cast will happily fire
@@ -5117,7 +6035,17 @@ local function Skynet_UseSpellOnTarget(caster, target, spellId)
       log("  HELP BLOCKED: " .. tostring(caster):sub(1,30) .. " — Help is never cast on an enemy (" .. tostring(target):sub(1,30) .. ")")
       return false, "help_on_enemy"
     end
+    -- PASS #92: a heal or buff, or a spell whose target rule only allows allies (read from the spell's own data), is
+    -- never cast on someone the caster is fighting
+    local supportKind = enOk and (isEnemyRel == 1 or isEnemyRel == true) and SkynetSpells and SkynetSpells.neverOnFoes(spellId)
+    if supportKind then
+      log("  SUPPORT BLOCKED: " .. tostring(spellId) .. " (" .. tostring(supportKind) .. ") — never cast on an enemy ("
+          .. tostring(target):sub(1,30) .. ")")
+      return false, "support_on_enemy"
+    end
   end
+  -- PASS #98: Commander Zhalk never attacks a party member beyond 3 m, nor catches one in an area attack
+  if Skynet_LeashCastBlocks and Skynet_LeashCastBlocks(caster, spellId, target) then return false, "leash" end
   -- PASS #59: Dip only on a surface/object, never a creature, and once per fight per caster.
   local isDip = Skynet_IsDipSpell and Skynet_IsDipSpell(spellId)
   if isDip then
@@ -5147,6 +6075,15 @@ local function Skynet_UseSpellOnTarget(caster, target, spellId)
       return false, "crossbow_needs_bonus"
     end
   end
+  -- PASS #102: a weapon strike / touch spell at a foe out of reach: Skynet walks up first (the real route, within this
+  -- turn's movement); out of reach with no such walk this turn: refused (the game would walk it in on its own).
+  if Skynet_WalkUpBeforeCast then
+    local okW, whyW = Skynet_WalkUpBeforeCast(caster, target, spellId)
+    if not okW then
+      log("  OUT OF REACH: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1,30) .. " — " .. tostring(whyW))
+      return false, "out_of_reach"
+    end
+  end
   -- Try NRD_RequestUseSpellsOnTarget first (most reliable, works with action points)
   local ok, err = pcall(function()
     Osi.NRD_RequestUseSpellsOnTarget(caster, target, spellId)
@@ -5156,6 +6093,7 @@ local function Skynet_UseSpellOnTarget(caster, target, spellId)
     if SkynetGates then SkynetGates.noteQueued(caster, target, spellId) end
     if Skynet_TurnQueued then Skynet_TurnQueued[resolveUuid(caster)] = true end   -- PASS #60
     if Skynet_XbowNoteCast then Skynet_XbowNoteCast(caster, spellId) end            -- PASS #65
+    if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end          -- PASS #87
     return true, "ok_nrd"
   end
   -- Fallback to RequestUseSpellsOnTarget
@@ -5167,6 +6105,7 @@ local function Skynet_UseSpellOnTarget(caster, target, spellId)
     if SkynetGates then SkynetGates.noteQueued(caster, target, spellId) end
     if Skynet_TurnQueued then Skynet_TurnQueued[resolveUuid(caster)] = true end   -- PASS #60
     if Skynet_XbowNoteCast then Skynet_XbowNoteCast(caster, spellId) end            -- PASS #65
+    if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end          -- PASS #87
     return true, "ok_request"
   end
   -- Last resort: Osi.UseSpell
@@ -5178,12 +6117,21 @@ local function Skynet_UseSpellOnTarget(caster, target, spellId)
     if SkynetGates then SkynetGates.noteQueued(caster, target, spellId) end
     if Skynet_TurnQueued then Skynet_TurnQueued[resolveUuid(caster)] = true end   -- PASS #60
     if Skynet_XbowNoteCast then Skynet_XbowNoteCast(caster, spellId) end            -- PASS #65
+    if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end          -- PASS #87
     return true, "ok_use"
   end
   return false, tostring(err3 or err2 or err)
 end
 
 local function Skynet_ExecuteActionOnPosition(caster, spellId, x, y, z)
+  if caster and caster ~= "" and Skynet_SurpriseBlocks and Skynet_SurpriseBlocks(caster, spellId) then return false, "surprised" end   -- PASS #76
+  if Skynet_JumpBlocks and Skynet_JumpBlocks(caster, spellId) then return false, "never_jump" end   -- PASS #94
+  if SkynetSong and SkynetSong.blocks(caster, spellId) then return false, "song_unheard" end   -- PASS #109
+  if Skynet_RopeSpellBlocks and Skynet_RopeSpellBlocks(caster, spellId, nil) then return false, "rope_spell" end   -- PASS #80
+  if caster and caster ~= "" and SkynetOncePerTurn and SkynetOncePerTurn.blocks(caster, spellId) then return false, "once_per_turn" end   -- PASS #87
+  if caster and caster ~= "" and Skynet_UselessActionBlocks and Skynet_UselessActionBlocks(caster, spellId) then return false, "useless_action" end   -- PASS #88
+  if caster and caster ~= "" and Skynet_ResourceBlocks and Skynet_ResourceBlocks(caster, spellId) then return false, "no_resource" end   -- PASS #92
+  if caster and caster ~= "" and Skynet_LeashCastBlocks and Skynet_LeashCastBlocks(caster, spellId, nil, x, z) then return false, "leash" end   -- PASS #98
   if SkynetMove and caster and caster ~= "" then pcall(SkynetMove.allowJump, caster) end   -- PASS #64
   if Skynet_XbowCanAfford and caster and caster ~= "" then   -- PASS #65: unloaded crossbow shot needs a Bonus Action
     local affordable, why = Skynet_XbowCanAfford(caster, spellId)
@@ -5260,6 +6208,8 @@ local function Skynet_ExecuteActionOnPosition(caster, spellId, x, y, z)
       log("  CAST POSITION: " .. spellId .. " at (" .. string.format("%.1f", x) .. "," .. string.format("%.1f", y) .. "," .. string.format("%.1f", z) .. ")")
       if Skynet_TurnQueued then Skynet_TurnQueued[resolved] = true end   -- PASS #60: a queued position cast
       if Skynet_XbowNoteCast then Skynet_XbowNoteCast(caster, spellId) end   -- PASS #65
+      if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end   -- PASS #87
+      if SkynetSpells then pcall(SkynetSpells.noteQueued, caster, spellId) end   -- PASS #92 (spell slots)
       return true, "ok_use_spell_at_position"
     end
 
@@ -5280,6 +6230,8 @@ local function Skynet_ExecuteActionOnPosition(caster, spellId, x, y, z)
       log("  CAST FALLBACK: " .. spellId .. " (self-target fallback)")
       if Skynet_TurnQueued then Skynet_TurnQueued[resolved] = true end   -- PASS #60
       if Skynet_XbowNoteCast then Skynet_XbowNoteCast(caster, spellId) end   -- PASS #65
+      if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end   -- PASS #87
+      if SkynetSpells then pcall(SkynetSpells.noteQueued, caster, spellId) end   -- PASS #92 (spell slots)
       return true, "ok_use_spell_fallback"
     end
 
@@ -5294,6 +6246,8 @@ local function Skynet_ExecuteActionOnPosition(caster, spellId, x, y, z)
   if ok then
     if Skynet_TurnQueued then Skynet_TurnQueued[resolved] = true end   -- PASS #60
     if Skynet_XbowNoteCast then Skynet_XbowNoteCast(caster, spellId) end   -- PASS #65
+    if SkynetOncePerTurn then SkynetOncePerTurn.note(caster, spellId) end   -- PASS #87
+    if SkynetSpells then pcall(SkynetSpells.noteQueued, caster, spellId) end   -- PASS #92 (spell slots)
     return true, "ok_use_spell_at_position"
   end
   return false, tostring(err)
@@ -5373,6 +6327,40 @@ end
 -- Called at the top of Skynet_AITurn: a fresh ledger for this turn.
 function SkynetMove.beginTurn(uuid)
   local key = resolveUuid(uuid)
+  -- PASS #105: Skynet re-plans a turn it took back after the base game AI's Action Surge (SkynetSurge). That turn's
+  -- movement is not new: keep its ledger (what Skynet walked counts, ordered walks included) and add what the base game
+  -- AI walked since - it spends the real Movement resource, Skynet's story walks don't.
+  local old = SkynetMove.ledger[key]
+  local replan = SkynetSurge and SkynetSurge.replanning[SkynetSurge.key(key)]
+  if replan and old and not old.ended then   -- PASS #106: not a ledger left over from an earlier turn
+    local amountNow, maxNow = SkynetMove.movement(key)
+    old.spent = (old.spent or 0) + (old.pending or 0)
+    old.pending = 0
+    old.at = nil
+    local walked = (amountNow and maxNow and maxNow > amountNow) and (maxNow - amountNow) or 0
+    if walked > (old.realWalked or 0) then
+      old.spent = old.spent + (walked - (old.realWalked or 0))
+      old.realWalked = walked
+    end
+    log(string.format("  MOVE LEDGER: %s keeps this turn's movement for the re-plan (%.1fm + %.1fm from Dash, %.1fm walked)",
+      tostring(key):sub(1, 40), old.base or 0, old.bonus or 0, old.spent))
+    return old
+  end
+  -- PASS #106: Skynet takes over a turn it has no ledger for (the game was loaded mid-turn, or the turn started under base
+  -- game control): its movement is what the real Movement resource has left, not a fresh full move (Skynet's story walks
+  -- don't spend that resource). A Dash the base game AI took shows as more than the maximum.
+  if replan then
+    local amountNow, maxNow = SkynetMove.movement(key)
+    if amountNow and maxNow and maxNow > 0 then
+      local walked = math.max(0, maxNow - amountNow)
+      SkynetMove.ledger[key] = { base = maxNow, speed = maxNow, bonus = math.max(0, amountNow - maxNow), spent = walked,
+        realWalked = walked, pending = 0, at = nil, blocked = false }
+      SkynetMove.watch[key] = nil
+      log(string.format("  MOVE LEDGER: %s — Skynet takes over a turn it has no ledger for: %.1fm of movement left (%.1fm walked)",
+        tostring(key):sub(1, 40), amountNow, walked))
+      return SkynetMove.ledger[key]
+    end
+  end
   -- The per-turn maximum, not the amount left: this runs as the turn starts, when the amount may still be what the
   -- previous turn left over (and story walks never spend it anyway).
   local amount, maxAmount = SkynetMove.movement(key)
@@ -5603,6 +6591,11 @@ end
 
 function SkynetMove.sample(w)
   if SkynetMove.watch[w.key] ~= w then return end
+  -- PASS #79: frozen while a reaction prompt waits for the player (SkynetFC is defined further down, so a global)
+  if Skynet_PromptPaused and Skynet_PromptPaused() then
+    Ext.Timer.WaitFor(SkynetMove.SAMPLE_MS, function() SkynetMove.sample(w) end)
+    return
+  end
   local t = SkynetMove.now()
   if (w.endsAt and t >= w.endsAt) or (t - w.startedAt) > SkynetMove.MAX_WATCH_MS then
     SkynetMove.watch[w.key] = nil
@@ -5629,6 +6622,9 @@ end
 -- during someone else's turn, or be completed by a warp.
 function SkynetMove.turnEnded(character)
   local key = resolveUuid(character)
+  -- PASS #106: this turn's ledger is done - a take-over on this character's next turn (SkynetSurge; a game loaded
+  -- mid-turn fires no TurnStarted to start a new one) must not reuse it
+  if SkynetMove.ledger[key] then SkynetMove.ledger[key].ended = true end
   local w = SkynetMove.watch[key]
   if not w then return end
   w.endsAt = SkynetMove.now() + SkynetMove.AFTER_TURN_MS
@@ -5645,6 +6641,11 @@ local function Skynet_MoveToPosition(caster, x, y, z)
   if not caster or caster == "" then return end
   local resolved = resolveUuid(caster)
   if resolved == "" then return end
+  if Skynet_SurpriseBlocks and Skynet_SurpriseBlocks(resolved, "walk") then return end   -- PASS #76
+  if Skynet_TieStays and Skynet_TieStays(resolved) then   -- PASS #84: walking off would free the grappled / tied victim
+    log("  MOVE SKIPPED: " .. resolved:sub(1,30) .. " stays by the party member it is tying up this turn")
+    return
+  end
 
   -- Get current position for distance calculation
   local cx, cy, cz
@@ -5763,6 +6764,13 @@ local function Skynet_MoveToPosition(caster, x, y, z)
   if ok2 then
     if Skynet_TurnQueued then Skynet_TurnQueued[resolved] = true end   -- PASS #60: a queued move counts as queued work
     SkynetMove.ordered(resolved, plan)
+    -- PASS #102: until the walk is over the game still reports the old spot, so the checks later in this plan ("did the
+    -- walk put an attack in reach?", the attack after the move) measured from where the character started: pass #30
+    -- emptied the cache, and it was refilled from that same spot. They now measure from where this walk ends.
+    PositionCache[resolved] = { x = targetX, y = targetY, z = targetZ, planned = true }
+    for key in pairs(DistanceCache) do
+      if key:find(resolved, 1, true) then DistanceCache[key] = nil end
+    end
     log("  MOVE: " .. moveSpeed .. " to (" .. string.format("%.1f", targetX) .. "," .. string.format("%.1f", targetY) .. "," .. string.format("%.1f", targetZ) .. ") dist=" .. string.format("%.1f", distance) .. "m" ..
         string.format(" — walking %.1fm of a %.1fm route (%.1fm of movement left before this)%s", plan.len, plan.total, plan.avail, plan.clamped and ", stopping where the movement runs out" or ""))
     return true
@@ -6067,23 +7075,13 @@ local function Skynet_MoveToward(enemyId, targetId, desiredDist, players)
       for _, threat in ipairs(adjacentThreats) do
         totalThreat = totalThreat + GetOpportunityAttackThreat(enemyId, threat.id)
       end
-      -- Check if this is a ranged character by examining their spells
+      -- Check if this is a ranged character
+      -- PASS #102: an archer is what Skynet_IsRangedFighter says (via Skynet_GetCasterWeaponRangeInfo). The spell scan
+      -- here counted anyone whose book has the generic ranged shot - since #101 everyone with a bow in the ranged slot,
+      -- a sword-and-crossbow fighter or a goblin with a spare shortbow included.
       local isRangedChar = false
-      local enemySpells = GetEnemyAvailableSpells(enemyId) or {}
-      for _, sp in ipairs(enemySpells) do
-        local spProps = GetSpellProperties(sp, enemyId)
-        if spProps and spProps.isRanged and not spProps.isMelee then
-          isRangedChar = true
-          break
-        end
-      end
-      -- A pure weapon-attacker (bandit archer, etc.) often has no real spellbook entries at
-      -- all, so the scan above finds nothing either way — fall back to the actual equipped
-      -- weapon (see Maintenance history pass #20).
-      if not isRangedChar then
-        local weaponInfo = Skynet_GetCasterWeaponRangeInfo(enemyId)
-        if weaponInfo and weaponInfo.isRanged then isRangedChar = true end
-      end
+      local weaponInfo = Skynet_GetCasterWeaponRangeInfo(enemyId)
+      if weaponInfo and weaponInfo.isRanged then isRangedChar = true end
       -- Melee: if opportunity attack risk is high and target is far, don't move toward target
       if totalThreat > 0.5 and dist > 6 and not isRangedChar then
         log("  MOVE BLOCKED: high opportunity attack risk (threat=" .. string.format("%.2f", totalThreat) .. ") — staying put")
@@ -6227,6 +7225,19 @@ local function HasActiveBuff(enemyId, spellName)
   -- Also check for Shillelagh condition directly (10-turn duration)
   local sOk, sVal = pcall(function() return Osi.HasStatus(enemyId, "Shillelagh") end)
   if sOk and (sVal == 1 or sVal == true) then return true end
+  -- PASS #101: a buff that goes on the weapon (Sacred Weapon: ApplyEquipmentStatus(MainHand, SACRED_WEAPON...)) is
+  -- active when the weapon already has it, and pointless with no such weapon (Zevlor recast it every turn)
+  if SkynetGates and SkynetGates.equipmentAffected then
+    local eOk, onWeapon, why = pcall(SkynetGates.equipmentAffected, enemyId, spellName)
+    if eOk and onWeapon then
+      local logKey = "__equipBuffLogged__" .. tostring(enemyId) .. tostring(spellName)
+      if not LOSCache[logKey] then
+        LOSCache[logKey] = true
+        log("  SELF-PREPARE: " .. tostring(spellName) .. " not needed — " .. tostring(why))
+      end
+      return true
+    end
+  end
   return false
 end
 
@@ -6464,6 +7475,137 @@ function Skynet_IsOffenseFailing(enemyId)
   return hitRate < 0.5 or lowDamage, why
 end
 
+-- ==================== PASS #108: HEROIC ACTION SURGE TO FINISH A DANGEROUS FOE ====================
+-- The user (2026-12-12), on Aradin surging to burn down a nearly dead worg in the Grove raid: "it has to be an enemy
+-- that is a very big potential threat if it's still alive to the person casting heroic action surge ... There's times
+-- where using heroic action surge, even when your HP is not low, is worth it because the enemy is that dangerous."
+-- So besides #56's HP race, Heroic Action Surge is allowed when the turn's planned attack (#90: one that reaches now)
+-- can finish a dangerous foe with the surge's extra action:
+--   * nearly dead: the foe has no more HP left than Skynet_FinishingBlowMaxHits average hits of the planned attack
+--     (the turn's own and the surge's), and more than Skynet_FinishingBlowMinHits of one (lower than that, the turn's
+--     own attack finishes it if it lands, and the surge is kept);
+--   * dangerous to the caster: what the foe can do to one target in a round - the most it did this fight (from its
+--     turn start to its next, AttackedBy) or the strongest attack in its spell book it can still pay for - is at least
+--     Skynet_FinishingBlowThreatPct of the caster's HP left. Low on HP, most foes count; at full HP only a very
+--     dangerous one does.
+-- The foe is remembered for the turn once the surge goes out (LOSCache), and PickBestTarget sends the turn's attacks
+-- at it. A surge allowed only for this is never spent on equipping looted gear (Skynet_TryGrantExtraAction).
+Skynet_FinishingBlowThreatPct = 50
+Skynet_FinishingBlowMaxHits = 2
+Skynet_FinishingBlowMinHits = 0.5
+Skynet_FinishingBlowTargetScore = 200   -- PickBestTarget: above every other target bonus (Invoke Duplicity's +1000 aside)
+
+-- Current HP (and max HP when known), or nil.
+function Skynet_HpNow(uuid)
+  if not uuid or uuid == "" then return nil end
+  local ok, hp, maxHp = pcall(function()
+    local h = Ext.Entity.Get(uuid).Health
+    return h.Hp, h.MaxHp
+  end)
+  if ok and type(hp) == "number" then return hp, maxHp end
+  local ok2, v = pcall(function() return Osi.GetHitpoints(uuid) end)
+  if ok2 and type(v) == "number" then return v, nil end
+  return nil
+end
+
+-- What one cast of `spell` does to one target on average: the spell reader's number, every projectile at that one
+-- target. A weapon strike's stats only say "the weapon" (the reader counts 6.5), so for one the caster's own average
+-- hit this fight is used once it has landed one.
+function Skynet_HitDamage(caster, spell)
+  local rd = SkynetSpells and SkynetSpells.read and SkynetSpells.read(spell)
+  local dmg = 0
+  if rd and rd.ok then dmg = (rd.dmg or 0) * math.max(1, math.min(tonumber(rd.count) or 1, 5)) end
+  local weapon = BASIC_WEAPON_ATTACK_SPELLS[string.lower(tostring(spell or ""))]
+    or (Skynet_MeleeWeaponSpell and Skynet_MeleeWeaponSpell(spell))
+    or (Skynet_RangedWeaponSpell and Skynet_RangedWeaponSpell(spell))
+  if weapon then
+    local rec = Skynet_OffenseRecord[resolveUuid(caster)]
+    if rec and rec.combat == tostring(CurrentCombatId or "") and (rec.nHits or 0) > 0 and (rec.damage or 0) > 0 then
+      dmg = rec.damage / rec.nHits
+    end
+  end
+  return dmg > 0 and dmg or nil
+end
+
+-- How much `foe` can do to one target in a round: the most it did to one target in one round this fight, or the
+-- strongest attack in its spell book it can still pay for, whichever is more. Returns amount, explanation (once a
+-- turn per foe, LOSCache).
+function Skynet_FoeThreat(foe)
+  local key = resolveUuid(foe)
+  local cached = LOSCache["__foeThreat__" .. key]
+  if cached then return cached[1], cached[2] end
+  local seen = 0
+  local rec = Skynet_OffenseRecord[key]
+  if rec and rec.combat == tostring(CurrentCombatId or "") then seen = tonumber(rec.maxRound) or 0 end
+  local kit, kitSpell = 0, nil
+  for _, s in ipairs(GetEnemyAvailableSpells(foe) or {}) do
+    local rd = SkynetSpells and SkynetSpells.read and SkynetSpells.read(s)
+    if rd and rd.ok and rd.role == "attack" and (rd.dmg or 0) > 0 then
+      local d = rd.dmg * math.max(1, math.min(tonumber(rd.count) or 1, 5))
+      if d > kit and (not SkynetSpells.canPay or SkynetSpells.canPay(foe, s)) then kit, kitSpell = d, s end
+    end
+  end
+  local threat, why = seen, string.format("did %.0f to one target in a round", seen)
+  if kit > seen then threat, why = kit, string.format("has %s (~%.0f)", tostring(kitSpell), kit) end
+  LOSCache["__foeThreat__" .. key] = { threat, why }
+  return threat, why
+end
+
+-- The foe the caster's planned attack can finish with a Heroic Action Surge's extra action, when one is dangerous
+-- enough to be worth it (the most dangerous, if several are). Returns foe, explanation - or nil, why not.
+function Skynet_FinishingBlowFoe(enemyId)
+  local planned = SkynetGates and SkynetGates.planned and SkynetGates.norm and SkynetGates.planned[SkynetGates.norm(enemyId)]
+  if not planned then return nil, "no attack planned yet" end
+  local pc = ClassifySpell(planned)
+  if pc and (pc.mobility or 0) > 0 then return nil, "the planned action is a move (" .. tostring(planned) .. ")" end
+  local hit = Skynet_HitDamage(enemyId, planned)
+  if not hit then return nil, "no damage estimate for " .. tostring(planned) end
+  local myHp = Skynet_HpNow(enemyId)
+  if not myHp or myHp <= 0 then return nil, "own HP unknown" end
+  local _, opp = Skynet_CombatSides(enemyId)
+  local best, bestThreat, bestWhy, low = nil, -1, nil, 0
+  for _, foe in ipairs(opp) do
+    local hp = Skynet_HpNow(foe)
+    if hp and hp > hit * Skynet_FinishingBlowMinHits and hp <= hit * Skynet_FinishingBlowMaxHits
+       and not IsDowned(foe) and IsValidTarget(enemyId, foe) and IsTargetReachable(enemyId, foe, planned) then
+      low = low + 1
+      local threat, tWhy = Skynet_FoeThreat(foe)
+      if threat * 100 >= myHp * Skynet_FinishingBlowThreatPct and threat > bestThreat then
+        best, bestThreat = foe, threat
+        bestWhy = string.format("finishing blow on %s: %.0f HP left, %s does ~%.0f a hit; it %s, %.0f%% of the caster's %.0f HP",
+          tostring(foe):sub(1, 40), hp, tostring(planned), hit, tWhy, threat * 100 / myHp, myHp)
+      end
+    end
+  end
+  if best then return best, bestWhy end
+  if low > 0 then
+    return nil, string.format("no nearly dead foe in reach can do %s%% of the caster's %.0f HP in a round",
+      tostring(Skynet_FinishingBlowThreatPct), myHp)
+  end
+  return nil, string.format("no foe in reach is down to %s hits of %s (~%.0f a hit)",
+    tostring(Skynet_FinishingBlowMaxHits), tostring(planned), hit)
+end
+
+-- PickBestTarget: the foe this turn's Heroic Action Surge was spent to finish comes first, for an attack that does damage.
+function Skynet_IsFinishingBlowFoe(caster, target)
+  local f = LOSCache["__finishFoe__" .. resolveUuid(caster)]
+  return f ~= nil and f == resolveUuid(target)
+end
+function Skynet_FinishingBlowBonus(caster, target, spell)
+  if not Skynet_IsFinishingBlowFoe(caster, target) then return 0 end
+  local rd = SkynetSpells and SkynetSpells.read and SkynetSpells.read(spell)
+  if not (BASIC_WEAPON_ATTACK_SPELLS[string.lower(tostring(spell or ""))] or (rd and rd.ok and (rd.dmg or 0) > 0)) then
+    return 0
+  end
+  local logKey = "__finishLogged__" .. resolveUuid(caster) .. "|" .. tostring(spell)
+  if not LOSCache[logKey] then
+    LOSCache[logKey] = true
+    log("  FINISHING BLOW: " .. tostring(target):sub(1, 40) .. " first — the Heroic Action Surge was spent to finish it (+"
+      .. tostring(Skynet_FinishingBlowTargetScore) .. ")")
+  end
+  return Skynet_FinishingBlowTargetScore
+end
+
 -- ==================== PASS #57: RAGE ====================
 -- Reported: a raging enemy cast Rage again at the start of every turn, and cast End Rage at party members.
 --   * Rage was re-cast because "is the buff already on?" only knew the names RAGE / RAGE_TOTEM_BEAR etc. guessed
@@ -6523,8 +7665,62 @@ function Skynet_IsRageStartSpell(spellId)
     local ok, uc = pcall(function() return Ext.Stats.Get(id).UseCosts end)
     result = ok and type(uc) == "string" and string.lower(uc):find("rage:", 1, true) ~= nil or false
   end
+  -- PASS #91 (Grove raid 2026-12-04: a raging goblin cast Shout_FOR_Bugbear_Enrage again): an "enrage" shout, or any
+  -- spell that puts a status from the SG_Rage group on its caster, starts a rage too - whatever the spell is called.
+  if not result and s:find("enrage", 1, true) then
+    local okT, st = pcall(function() return Ext.Stats.Get(id).SpellType end)
+    result = okT and string.lower(tostring(st or "")) == "shout" or Skynet_IsSelfOnlySpell(id)
+  end
+  if not result and SkynetGates and SkynetGates.statusesFor then
+    local okS, statuses = pcall(SkynetGates.statusesFor, id)
+    if okS and type(statuses) == "table" then
+      for _, st in ipairs(statuses) do
+        if Skynet_IsRageStatusId(tostring(st)) then result = true break end
+      end
+    end
+  end
   Skynet_RageStartCache[id] = result
   return result
+end
+
+-- PASS #91: a rage starting while the caster is already raging. Skynet never queues that (Skynet_ExtraordinaryAllowed),
+-- so it is the base game AI: logged, and counted as misusing this character's leftovers (pass #62 rule).
+function Skynet_NoteRageRecast(caster, spellId)
+  if caster == "" or not Skynet_IsRageStartSpell(spellId) or not Skynet_IsRaging(caster) then return false end
+  if not (IsActualEnemy(caster) or IsActualAlly(caster)) then return false end   -- only characters Skynet plays
+  log("  RAGE RECAST: " .. tostring(caster):sub(1, 40) .. " started " .. tostring(spellId) .. " while already raging — the base game AI")
+  if Skynet_FlagBaseAIMisuse then Skynet_FlagBaseAIMisuse(caster, "cast " .. tostring(spellId) .. " while already raging") end
+  return true
+end
+
+-- PASS #91: the first rage-starting spell in the character's WHOLE spell book (the base game AI uses all of it, not
+-- just the spells Skynet considers), or nil.
+function Skynet_RageSpellInBook(uuid)
+  local found = nil
+  pcall(function()
+    local e = Ext.Entity.Get(uuid)
+    for _, sp in ipairs(e.SpellBook.Spells) do
+      local id = sp.Id and sp.Id.OriginatorPrototype
+      if id and Skynet_IsRageStartSpell(id) then found = tostring(id) return end
+    end
+  end)
+  return found
+end
+
+-- PASS #91: a raging character that could rage again must not be left a spare Bonus Action: the base game AI spent
+-- one on a second Enrage while Skynet still held the goblin's turn. Takes the real Bonus Action away (the Action is
+-- untouched). Used when the turn goes to the base game AI (Skynet_ReleaseBaseAI). Returns true when it took one.
+function Skynet_RageGuardBonus(uuid, when)
+  if not Skynet_IsRaging(uuid) then return false end
+  local rageSpell = Skynet_RageSpellInBook(uuid)
+  if not rageSpell or not Skynet_SpendRealActionPoints then return false end
+  local _, tookB = Skynet_SpendRealActionPoints(uuid, 99, 0)
+  if (tookB or 0) > 0 then
+    log("  RAGE GUARD: " .. tostring(uuid):sub(1, 40) .. " is already raging and has " .. rageSpell ..
+        " — its bonus action is taken (" .. tostring(when) .. ") so the base game AI can't rage again")
+    return true
+  end
+  return false
 end
 
 -- A spell whose TargetConditions only allow the caster ("Self()", "Self() and not Dead()"...). PickBestTarget
@@ -6600,11 +7796,17 @@ function Skynet_ExtraordinaryAllowed(enemyId, spellId)
   if Skynet_IsEndRageSpell(spellId) then
     return false, "Skynet never ends a rage (no rule yet for when it is worth a bonus action)"
   end
-  if s:find("rage", 1, true) and Skynet_IsRageStartSpell(spellId) and Skynet_IsRaging(enemyId) then
+  -- PASS #91: no "rage" name pre-filter any more (Enrage and status-based rages, see Skynet_IsRageStartSpell)
+  if Skynet_IsRageStartSpell(spellId) and Skynet_IsRaging(enemyId) then
     return false, "already raging"
   end
   if s:find("heroicactionsurge", 1, true) then
-    return Skynet_IsOutmatchedOnHp(enemyId)
+    local ok, why = Skynet_IsOutmatchedOnHp(enemyId)
+    if ok then return ok, why end
+    -- PASS #108: or the surge's extra action finishes a foe dangerous to the caster (the third value is that foe)
+    local okF, foe, fWhy = pcall(Skynet_FinishingBlowFoe, enemyId)
+    if okF and foe then return true, fWhy, foe end
+    return false, tostring(why) .. "; " .. (okF and tostring(fWhy) or ("finishing-blow check failed: " .. tostring(foe)))
   elseif s:find("hyperfocus", 1, true) then
     local hp = Skynet_HpPct(enemyId)
     if not hp or hp >= Skynet_HyperFocusHpPct then
@@ -6667,7 +7869,8 @@ local function FindAllyHealSpells(caster)
   for _, spell in ipairs(spells) do
     local s = string.lower(spell or "")
     if s:find("heal") or s:find("cure") or s:find("restoration")
-       or s:find("lay_on_hands") then
+       or s:find("lay_on_hands")
+       or (SkynetSpells and SkynetSpells.isSupport(spell) == "heal") then   -- PASS #92: any spell that heals, by its data
       healSpells[#healSpells + 1] = spell
     end
   end
@@ -6678,7 +7881,7 @@ local function CanHealTarget(caster, spell, target)
   local props = GetSpellProperties(spell)
   if not props then return false end
   local dist = GetDistanceBetween(caster, target)
-  if dist > props.rangeMeters then return false end
+  if dist > ((Skynet_SpellReach and Skynet_SpellReach(props, caster, target)) or props.rangeMeters) then return false end   -- PASS #102
   if not props.ignoresVisionBlock then
     local los = CheckLineOfSight(caster, target)
     if not los then return false end
@@ -6816,8 +8019,185 @@ local function ShouldBaseGameControl(uuid)
     return false
 end
 
+-- PASS #70: what a spell costs - "action", "bonus" or nil (free / unknown) - from its UseCosts stat.
+function Skynet_SpellCostKind(spell, caster)
+  local ok, props = pcall(GetSpellProperties, spell, caster)
+  if not ok or not props or not props.useCosts or props.useCosts == "" then return nil end
+  local uc = string.lower(props.useCosts)
+  if uc:find("bonusactionpoint") then return "bonus" end
+  if uc:find("actionpoint") then return "action" end
+  return nil
+end
+
+-- The creature who landed the tie already has the rope, when more than five meters
+-- are on the victim. On its later turns it runs that rope out, short of the end, and
+-- drags. Anyone else uses the tie-up crowd and chance: walk over, Grab Rope (a bonus
+-- action), and on the turn after that run and drag. Five meters or less is left
+-- alone, and the enemy goes on to a normal attack.
+-- PASS #103 (user, 2026-12-10: "Yes, fix it"): another mod's globals live in its own table, Mods[<its ModTable>], not
+-- in Skynet's, so the bare apcs_RopeHoldOf / apcs_RopeGrabbable below were always nil and Skynet_TryHaul never hauled
+-- (nobody held a rope, no tied foe was "worth taking"). The Rest System's helpers are read from its mod table
+-- (apcs_RestSystem_645184c2-..., then the Mods.apcs_RestSystem table it publishes some of its API in). Nil when the
+-- Rest System isn't loaded.
+function Skynet_RestSystemFn(name)
+  for _, modTable in ipairs({ "apcs_RestSystem_645184c2-5240-164d-408f-919df0888e6d", "apcs_RestSystem" }) do
+    local ok, fn = pcall(function() return Mods[modTable][name] end)
+    if ok and type(fn) == "function" then return fn end
+  end
+  return nil
+end
+
+function Skynet_NoteTieSuccess(caster, victim)
+  local key = resolveUuid(caster)
+  if key == "" or (IsActualAlly and IsActualAlly(key)) then return end
+  log("  HAUL: " .. key:sub(1, 30) .. " tied " .. tostring(victim):sub(1, 30) .. " — the rope is already in hand")
+end
+
+function Skynet_TryHaul(enemyId, players)
+  local caster = resolveUuid(enemyId)
+  if caster == "" or IsActualAlly(caster) then return false end
+  if SkynetTie == nil or (SkynetTie.scriptedRoper and SkynetTie.scriptedRoper(caster)) then return false end
+  local function cast(spell, target)
+    if Skynet_SurpriseBlocks and Skynet_SurpriseBlocks(caster, spell) then return false end
+    SkynetRopeCasting = true
+    local ok = Skynet_UseSpellOnTarget(caster, target, spell)
+    SkynetRopeCasting = false
+    return ok == true
+  end
+  local function pos(id)
+    local ok, x, y, z = pcall(function() return Osi.GetPosition(id) end)
+    if ok and type(x) == "number" then return x, y or 0, z or 0 end
+  end
+  local function points(name)
+    local ok, n = pcall(function() return Osi.GetActionResourceValuePersonal(caster, name, 0) end)
+    if ok and tonumber(n) then return tonumber(n) end
+    return 1
+  end
+  local function plant()
+    SkynetTie.stay[SkynetTie.key(caster)] = true
+  end
+  -- Run away from the victim, stopping a step inside the free rope. Returns whether a walk was ordered.
+  local function runOut(victim, slack)
+    local left = Skynet_DragMovementLeft(caster)
+    if left == nil or left < 1 then return false end
+    local ex, ey, ez = pos(caster)
+    local vx, _, vz = pos(victim)
+    if not ex or not vx then return false end
+    local dx, dz = ex - vx, ez - vz
+    local dist = math.sqrt(dx * dx + dz * dz)
+    if dist < 0.25 then dx, dz, dist = 1, 0, 0 end
+    local cap = (type(slack) == "number") and math.max(0, slack - 1.5) or 9
+    if dist >= cap - 0.4 then return false end
+    local step = math.min(left, cap - dist)
+    if step < 1 then return false end
+    local len = math.max(dist, 0.25)
+    local tx, tz = ex + dx / len * step, ez + dz / len * step
+    if Skynet_PathHasHazards(ex, ey, ez, tx, ey, tz) then
+      log("  HAUL: hazards along the rope — it drags from where it stands")
+      return false
+    end
+    Skynet_MoveToPosition(caster, tx, ey, tz)
+    log(string.format("  HAUL: %s runs the rope out %.1fm (free length %.1fm)", caster:sub(1, 30), step, cap))
+    return true
+  end
+  local function finishHaul(victim, slack)
+    if type(slack) == "number" and slack < 1 then return false end
+    local ran = runOut(victim, slack)
+    plant()
+    if points("ActionPoint") < 1 then
+      return ran, nil
+    end
+    if cast("Target_apcs_Rope_PullToSafety", victim) then
+      log("  HAUL: " .. caster:sub(1, 30) .. " drags " .. tostring(victim):sub(1, 30))
+      return true, "action"
+    end
+    return ran, nil
+  end
+
+  -- PASS #103: the Rest System's rope helpers, from its own mod table (Skynet_RestSystemFn)
+  local ropeGrabbable = Skynet_RestSystemFn("apcs_RopeGrabbable")
+  local ropeHoldOf = Skynet_RestSystemFn("apcs_RopeHoldOf")
+  local function ropeWorthTaking(victim)
+    return ropeGrabbable ~= nil and ropeGrabbable(victim) == true
+  end
+
+  if ropeHoldOf then
+    local victim, _, slack = ropeHoldOf(caster)
+    if victim then
+      if not ropeWorthTaking(victim) then return false end
+      local did, cost = finishHaul(victim, slack)
+      if did then return true, cost end
+      return false
+    end
+  end
+
+  local list = players
+  if type(list) ~= "table" or #list == 0 then
+    local ok, got = pcall(GetPlayerTargets)
+    list = ok and got or nil
+  end
+  if type(list) ~= "table" then return false end
+  local moveLeft = Skynet_DragMovementLeft(caster) or 9
+  local best, bestDist, bestN, bestSmall, bestHurt = nil, nil, 0, false, 0
+  for _, cand in ipairs(list) do
+    local target = safeStr(cand)
+    if target ~= "" and SkynetTie.tied(target)
+       and ropeWorthTaking(target)
+       and not SkynetTie.osi1("IsDead", target)
+       and not SkynetTie.hasStatus(target, SkynetTie.RESERVED_STATUS)
+       and not Skynet_IsTargetUndetected(target)
+       and SkynetTie.osi1("IsPartyMember", target, 1) then
+      local okD, dist = pcall(function() return Osi.GetDistanceTo(caster, target) end)
+      dist = okD and tonumber(dist) or nil
+      local n, small = SkynetTie.crowd(caster, target)
+      if dist and n >= SkynetTie.MIN_CROWD and (dist <= 1.5 or dist - 1.2 <= moveLeft) then
+        local hpOk, hp = pcall(Skynet_HpPct, target)
+        local hurt = 1 - math.max(0, math.min(100, (hpOk and tonumber(hp)) or 100)) / 100
+        local score = (1 + hurt) + (small and 0.1 or 0) - dist * 0.01
+        if not best or score > best.score then
+          best = { target = target, score = score }
+          bestDist, bestN, bestSmall, bestHurt = dist, n, small, hurt
+        end
+      end
+    end
+  end
+  if not best then return false end
+  local chance = 30 + math.min(30, 10 * (bestN - SkynetTie.MIN_CROWD)) + (bestSmall and 20 or 0) + math.floor(bestHurt * 30) + 20
+  chance = math.min(90, chance)
+  local roll = math.random(100)
+  log(string.format("  HAUL PLAN: %s -> tied %s (%.1fm, %d nearby) — roll %d vs %d%%",
+    caster:sub(1, 30), best.target:sub(1, 30), bestDist, bestN, roll, chance))
+  if roll > chance then
+    log("  HAUL: not this turn")
+    return false
+  end
+  if bestDist > 1.5 then
+    local ex, ey, ez = pos(caster)
+    local tx, ty, tz = pos(best.target)
+    if not ex or not tx or Skynet_PathHasHazards(ex, ey, ez, tx, ty, tz) then return false end
+    local dx, dz = tx - ex, tz - ez
+    local d = math.sqrt(dx * dx + dz * dz)
+    local step = math.min(moveLeft, math.max(0, d - 1.2))
+    if d < 0.5 or step < 0.5 then return false end
+    Skynet_MoveToPosition(caster, ex + dx / d * step, ey, ez + dz / d * step)
+    plant()
+    log(string.format("  HAUL: %s goes for the rope on %s", caster:sub(1, 30), best.target:sub(1, 30)))
+    return true, nil
+  end
+  if points("BonusActionPoint") < 1 then return false end
+  pcall(Osi.AddSpell, caster, "Target_apcs_Rope_GrabRope", 1, 1)
+  if not cast("Target_apcs_Rope_GrabRope", best.target) then return false end
+  log("  HAUL: " .. caster:sub(1, 30) .. " grabs the rope on " .. best.target:sub(1, 30))
+  plant()
+  return true, "bonus"
+end
+
 local function Skynet_SelfPrepare(enemyId, players)
   if not enemyId or enemyId == "" then return false end
+  local hauled, haulCost, haulExtra = Skynet_TryHaul(enemyId, players)
+  if hauled then
+    return true, haulCost, haulExtra
+  end
 
   -- Priority 0.5: Condition-cure potions (Poisoned/Petrified/Blinded)
   -- PASS #37: new. The user asked specifically for "if they are poisoned, they use
@@ -6881,7 +8261,16 @@ local function Skynet_SelfPrepare(enemyId, players)
       end
       return nil
     end)
-    if tierOk75 and (tier75 == "small" or tier75 == "medium_large") and math.random(100) <= 40 then
+    -- PASS #80: the size tier no longer matters (Tie Up is the one prone-only spell); Skynet_TryApcsRopeTieUp checks
+    -- the rope, the target's state and reach itself
+    -- PASS #84: the tie-up planner (Skynet_PlanTieUp) decides: rope kind, target, odds and the crowd rule; its own
+    -- roll replaces the flat 40 %. A grapple also keeps the bonus action for Gray's Bondage (third return value).
+    if Skynet_PlanTieUp then
+      local tiedUp, tieUpCost, tieUpCost2 = Skynet_PlanTieUp(enemyId, players)
+      if tiedUp then
+        return true, tieUpCost, tieUpCost2
+      end
+    elseif math.random(100) <= 40 then
       local preferGrappleSetup75 = (tier75 == "small") or Skynet_ShouldGrappleBeforeTieUp(enemyId)
       local tiedUp, tieUpCost = Skynet_TryApcsRopeTieUp(enemyId, nil, nil, nil, preferGrappleSetup75)
       if tiedUp then
@@ -6891,6 +8280,32 @@ local function Skynet_SelfPrepare(enemyId, players)
   end
 
   local spells = GetEnemyAvailableSpells(enemyId) or {}
+
+  -- PASS #89, Priority 0.9: coat the weapon BEFORE the turn's weapon attack (the base game AI and the generic buff
+  -- loop below put it after the attacks, or not at all). Same action rule as PASS #70: an action-costing coating is
+  -- skipped when the planned attack needs the action too.
+  do
+    local plannedAtk = SkynetGates and SkynetGates.planned and SkynetGates.norm and SkynetGates.planned[SkynetGates.norm(enemyId)]
+    if plannedAtk and Skynet_IsWeaponAttackSpell(plannedAtk) then
+      for _, spell in ipairs(spells) do
+        if Skynet_IsWeaponCoatSpell(spell) and not Skynet_UselessActionWhy(enemyId, spell)
+           and not Skynet_HasUsedLimitedSpell(enemyId, spell)
+           and not (SkynetOncePerTurn and SkynetOncePerTurn.used(enemyId, spell)) then
+          local coatCost = Skynet_SpellCostKind(spell, enemyId)
+          if coatCost == "action" and Skynet_SpellCostKind(plannedAtk, enemyId) == "action" then
+            log("  SELF-PREPARE: skipping coating " .. spell .. " — it costs the action the planned attack (" .. plannedAtk .. ") needs")
+          else
+            log("  SELF-PREPARE: coating the weapon first with " .. spell .. " (before " .. plannedAtk .. ")")
+            if Skynet_ExecuteUseSpell(enemyId, spell, nil) then
+              Skynet_MarkLimitedSpellUsed(enemyId, spell)
+              LOSCache["__castThisTurn__" .. spell] = true
+              return true, coatCost
+            end
+          end
+        end
+      end
+    end
+  end
 
   -- Priority 1: Self-buff spells
   for _, spell in ipairs(spells) do
@@ -6907,9 +8322,9 @@ local function Skynet_SelfPrepare(enemyId, players)
     -- option EnemyAllowWildshape is on; a long fight crashed right after one of these casts.
     -- PASS #56: Heroic Action Surge / Hyper Focus / Dig Deeper only when Skynet_ExtraordinaryAllowed says the
     -- situation calls for them (they were being cast here on turn 1-2 of every fight).
-    local extraOk, extraWhy = true, nil
+    local extraOk, extraWhy, extraFoe = true, nil, nil
     if cat and cat.selfbuff > 0 and cat.mobility == 0 and not Skynet_HasUsedLimitedSpell(enemyId, spell) then
-      extraOk, extraWhy = Skynet_ExtraordinaryAllowed(enemyId, spell)
+      extraOk, extraWhy, extraFoe = Skynet_ExtraordinaryAllowed(enemyId, spell)
       if not extraOk then
         log("  EXTRAORDINARY GATE: holding " .. spell .. " — " .. tostring(extraWhy))
       elseif extraWhy then
@@ -6918,6 +8333,8 @@ local function Skynet_SelfPrepare(enemyId, players)
     end
     if cat and cat.selfbuff > 0 and cat.mobility == 0 and not Skynet_HasUsedLimitedSpell(enemyId, spell)
        and extraOk
+       and not (SkynetOncePerTurn and SkynetOncePerTurn.used(enemyId, spell))   -- PASS #87
+       and not (Skynet_UselessActionWhy and Skynet_UselessActionWhy(enemyId, spell))   -- PASS #88
        and not Skynet_WildshapeBlocked(enemyId, cat, spell)
        and not (SkynetGates and SkynetGates.skipBuff(enemyId, spell)) then
       if not HasActiveBuff(enemyId, spell) then
@@ -6941,10 +8358,73 @@ local function Skynet_SelfPrepare(enemyId, players)
            not s:find("dimension door") and not s:find("thunderstep") and not s:find("far step") and
            not s:find("readyattack") and not s:find("overwatch") and not s:find("opportunity") and
            not s:find("counter") and not s:find("riposte") and not s:find("reaction") then
+          -- PASS #70 (reported live, Wyll in the Grove raid): a buff that costs the ACTION (RAW_Shout_Dodge) was cast
+          -- with six goblins in reach, then the planned attack (Arms of Hadar) had no action left and was refused - he
+          -- just stood there. A buff that needs the action is skipped when the turn's planned attack needs it too;
+          -- bonus-action and free buffs are still cast.
+          local plannedAtk = SkynetGates and SkynetGates.planned and SkynetGates.norm and SkynetGates.planned[SkynetGates.norm(enemyId)]
+          -- PASS #94 (Grove raid 2026-12-05, Wyll "just skipped his turn"): ClassifySpell calls every shout a self-buff,
+          -- so Arms of Hadar - the turn's planned ATTACK - was "cast as a buff" here, refused (SELF-CAST BLOCKED) and
+          -- the action counted as spent anyway; Phase 2 then had "no action left". The turn's planned attack is never a
+          -- buff, and neither is a spell the spell reader calls an attack or control (it does damage / something harmful).
+          if plannedAtk == spell then goto continue_selfbuff end
+          do
+            local rd = SkynetSpells and SkynetSpells.read and SkynetSpells.read(spell)
+            -- PASS #96 (Grove raid 2026-12-05, Zevlor): a spell that can only be cast on the caster is a buff even when
+            -- it reads as an attack - Hellish Rebuke puts a status on Zevlor that burns whoever hits him (free, lasts
+            -- until it fires). #94 blocked it here and he cast Sanctuary on himself instead.
+            if rd and rd.ok and (rd.role == "attack" or rd.role == "control") and rd.targets ~= "self" then
+              log("  SELF-PREPARE: " .. spell .. " is not a buff (reads as " .. rd.role .. ") — left for the attack")
+              goto continue_selfbuff
+            end
+            -- PASS #96: a buff that can go on an ally (Sanctuary, Shield of Faith...) follows the #93 rule on the caster
+            -- too: only while a foe can get at it. Out of reach, it is left for the support planner (an ally in danger).
+            if rd and rd.ok and rd.support == "buff" and rd.targets ~= "self" and Skynet_SupportRisk then
+              local okR, risk = pcall(Skynet_SupportRisk, enemyId, players or {})
+              if okR and (risk or 0) <= 0 then
+                log("  SELF-PREPARE: holding " .. spell .. " — no foe can get at the caster (left for an ally in danger)")
+                goto continue_selfbuff
+              end
+            end
+          end
+          -- PASS #90 (Grove raid: Zevlor and an adventurer used Action Surge with every foe 20-35 m away, then had
+          -- nothing to attack and the extra action was lost): an Action Surge only when the planned action is an
+          -- attack that reaches now (not a jump/dash to close in, and not nothing at all).
+          if s:find("actionsurge", 1, true) then
+            -- PASS #105: one surge a turn - not on top of one this character already used this turn (Skynet's re-plan
+            -- after the base game AI's own surge)
+            local already = SkynetSurge and SkynetSurge.surgedThisTurn(enemyId)
+            if already then
+              log("  SELF-PREPARE: holding " .. spell .. " — already surged this turn (" .. tostring(already) .. ")")
+              goto continue_selfbuff
+            end
+            local pc = plannedAtk and ClassifySpell(plannedAtk)
+            if not plannedAtk or (pc and pc.mobility > 0) then
+              log("  SELF-PREPARE: holding " .. spell .. " — no attack reaches anyone this turn (planned: " .. tostring(plannedAtk) .. ")")
+              goto continue_selfbuff
+            end
+          end
+          if plannedAtk and plannedAtk ~= spell and Skynet_SpellCostKind(spell, enemyId) == "action"
+             and Skynet_SpellCostKind(plannedAtk, enemyId) == "action" then
+            log("  SELF-PREPARE: skipping " .. spell .. " — it costs the action the planned attack (" .. plannedAtk .. ") needs")
+            goto continue_selfbuff
+          end
+          -- PASS #101 (Grove raid 2026-12-10, Zevlor): an unloaded crossbow (apcs_RestSystem) costs an NPC the Bonus
+          -- Action to fire; Sacred Weapon took it every turn, so no shot was possible (not even for the base game AI
+          -- after a hand-back). A bonus-action buff is held while the crossbow needs that Bonus Action.
+          do
+            local keepWhy = Skynet_XbowKeepBonusWhy and Skynet_XbowKeepBonusWhy(enemyId, spell, plannedAtk)
+            if keepWhy then
+              log("  SELF-PREPARE: holding " .. spell .. " — " .. keepWhy)
+              goto continue_selfbuff
+            end
+          end
           log("  SELF-PREPARE: casting buff " .. spell)
           local castOk = Skynet_ExecuteUseSpell(enemyId, spell, nil)
           if castOk then
             Skynet_MarkLimitedSpellUsed(enemyId, spell)
+            -- PASS #108: a surge spent to finish a foe - the turn's attacks go at that foe (PickBestTarget)
+            if extraFoe then LOSCache["__finishFoe__" .. resolveUuid(enemyId)] = resolveUuid(extraFoe) end
             if Skynet_IsWildshapeFormSpell(spell) then
               Skynet_WildshapeCastCombat[enemyId] = tostring(CurrentCombatId or "")
             end
@@ -6955,6 +8435,11 @@ local function Skynet_SelfPrepare(enemyId, players)
             -- Sanctuary as a Full-Illithid) that Skynet_HasUsedLimitedSpell has no way to know
             -- about at all.
             LOSCache["__castThisTurn__" .. spell] = true
+          end
+          -- PASS #94: a refused cast spent nothing - try the next buff instead of reporting the action as used
+          if not castOk then
+            log("  SELF-PREPARE: " .. spell .. " was refused — nothing spent, trying the next one")
+            goto continue_selfbuff
           end
           -- PASS #42: this branch previously always returned bare `true` — `prepareCost`
           -- (the caller's second return value) came back nil, so this self-buff cast was
@@ -6980,6 +8465,7 @@ local function Skynet_SelfPrepare(enemyId, players)
         end
       end
     end
+    ::continue_selfbuff::
   end
 
   -- Priority 1.5: equip gear looted off a tied-up target (PASS #49)
@@ -7051,6 +8537,11 @@ local function Skynet_SelfPrepare(enemyId, players)
       if healCastOk then
         Skynet_MarkLimitedSpellUsed(enemyId, healSpell)
       end
+      -- PASS #94: a refused heal spent nothing (it used to report its cost as spent anyway)
+      if not healCastOk then
+        log("  SELF-PREPARE: " .. healSpell .. " was refused — nothing spent")
+        goto skynetHealRefused
+      end
       -- PASS #50: resolve the real cost the same way Priority 1's self-buff branch already
       -- does (GetSpellProperties().useCosts), rather than returning bare `true` with no cost —
       -- this branch already handles a real once-per-short-rest resource (Shout_DigDeeper,
@@ -7069,6 +8560,7 @@ local function Skynet_SelfPrepare(enemyId, players)
       end
       return true, healCost
     end
+    ::skynetHealRefused::   -- PASS #94
     local healPotion = FindHealingPotion(enemyId)
     if healPotion then
       -- PASS #37: drinking a potion is a Bonus Action in vanilla BG3 (confirmed against
@@ -7089,11 +8581,23 @@ local function Skynet_SelfPrepare(enemyId, players)
       local potionCost = Skynet_GetItemUseCost(healPotion)
       if potionCost ~= "bonusaction" and players and #players > 0 then
         local adjacentOk, adjacentThreats = pcall(GetAdjacentThreats, enemyId, players)
-        if adjacentOk and adjacentThreats and #adjacentThreats > 0 then
-          local safeOk, sx, sy, sz = pcall(FindLOSsafePosition, enemyId, players, 6.0)
-          if safeOk and sx then
-            log("  SELF-PREPARE: retreating before drinking healing potion (cost=" .. tostring(potionCost) .. ", adjacent threat)")
+        -- PASS #81: only away from foes who can't punish it, or as a high-AC bait
+        local provOk, provokers = pcall(Skynet_RetreatProvokers, enemyId, players)
+        local verdict, detail = nil, nil
+        if provOk and provokers and #provokers > 0 then verdict, detail = Skynet_RetreatVerdict(enemyId, provokers) end
+        if provOk and provokers and #provokers > 0 and not verdict then
+          log("  SELF-PREPARE: drinking the healing potion where it stands — moving away from " .. #provokers .. " adjacent foe(s) would draw an opportunity attack")
+        elseif adjacentOk and adjacentThreats and #adjacentThreats > 0 then
+          if verdict == "bait" then log("  SELF-PREPARE: hard to hit (" .. tostring(detail) .. ") — retreats to drink, baiting the opportunity attack") end
+          if verdict == "declines" then log("  SELF-PREPARE: knows " .. tostring(detail) .. " — retreats to drink") end   -- PASS #83
+          -- PASS #82: was pcall(FindLOSsafePosition, ...), a local defined further down = nil here, so this never moved
+          local safeOk, sx, sy, sz, how = pcall(Skynet_FindRetreatSpot, enemyId, players, 6.0, adjacentThreats)
+          local exOk, ex0, ey0, ez0 = pcall(function() return Osi.GetPosition(enemyId) end)
+          if safeOk and sx and not (exOk and type(ex0) == "number" and Skynet_PathHasHazards(ex0, ey0, ez0, sx, sy, sz)) then
+            log("  SELF-PREPARE: retreating " .. tostring(how) .. " before drinking healing potion (cost=" .. tostring(potionCost) .. ", adjacent threat)")
             Skynet_MoveToPosition(enemyId, sx, sy, sz)
+          else
+            log("  SELF-PREPARE: no safe spot to retreat to — drinking where it stands")
           end
         end
       end
@@ -7157,6 +8661,8 @@ end
 
 local function Skynet_ReleaseBaseAI(enemyId)
   if not enemyId or enemyId == "" then return end
+  -- PASS #91: a raging character that could rage again gets the turn without a spare bonus action
+  if Skynet_RageGuardBonus then pcall(Skynet_RageGuardBonus, enemyId, "turn handed to the base game AI") end
   pcall(function()
     Osi.RemoveStatus(enemyId, "PAUSED")
   end)
@@ -7171,7 +8677,100 @@ end
 
 local actedThisTurn = {}
 
-local function Skynet_ExecuteDirect(enemyId, players, summonPairs)
+-- ==================== PASS #94: A REFUSED CAST IS NOT THE TURN; SKYNET NEVER JUMPS ====================
+-- Grove raid 2026-12-05. User: "A block cast should not end a characters turn if they still have actions and an
+-- alternative spell they can use. And skynet should never choose jump."
+-- * A cast Skynet's own gates refused (SELF-CAST BLOCKED, a crossbow with no bonus action to load it, no spell slot,
+--   a hidden target...) used to count as the turn's attack: the action was struck off Skynet's ledger and the turn
+--   went on as if it had been spent. Now the refused spell is noted for the rest of this turn (ChooseBestAction
+--   skips it: LOSCache is cleared at every turn start), nothing is spent, and the next best choice is cast instead
+--   (Skynet_CastBestAttack, at most Skynet_CastRetries choices). With nothing else to use, the base game AI gets the
+--   turn (the pass #60 rule). A refusal that stops every spell (surprised) is not retried.
+-- * Jump - the movement action: a spell that only moves its caster (the spell reader's role "move") and is a jump
+--   (the IsJump flag or "Jump" in its name) - is never Skynet's choice and is refused at the three chokepoints:
+--   Skynet walks instead. Pounces and leaping attacks do damage (role "attack") and are not affected, nor is Enhance
+--   Leap (a buff), nor what the base game AI does with a turn it was handed.
+Skynet_CastRetries = 4
+Skynet_JumpCache = Skynet_JumpCache or {}
+Skynet_StopRetryReasons = { surprised = true, invalid_args = true, invalid_caster = true }
+
+function Skynet_IsJumpSpell(spellId)
+  local id = tostring(spellId or "")
+  if id == "" then return false end
+  local cached = Skynet_JumpCache[id]
+  if cached ~= nil then return cached end
+  local lower = id:lower()
+  local named = lower:find("jump", 1, true) ~= nil
+  local rd = SkynetSpells and SkynetSpells.read and SkynetSpells.read(id)
+  local isJump
+  if rd and rd.ok then
+    isJump = rd.role == "move" and (named or rd.jump == true)
+  else
+    isJump = named and not lower:find("jolt", 1, true)   -- not read: by name (Jumping Jolt is an attack)
+  end
+  Skynet_JumpCache[id] = isJump and true or false
+  return Skynet_JumpCache[id]
+end
+
+function Skynet_JumpBlocks(caster, spellId)
+  if not Skynet_IsJumpSpell(spellId) then return false end
+  log("  JUMP BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1, 30) .. " — Skynet never jumps (it walks)")
+  return true
+end
+
+function Skynet_NoteRefusedCast(caster, spellId, why)
+  if not spellId or spellId == "" then return end
+  LOSCache["__refused__" .. tostring(spellId)] = true
+  log("  REFUSED: " .. tostring(spellId) .. " (" .. tostring(why) .. ") — not chosen again this turn, nothing spent")
+end
+
+-- why this spell is never Skynet's choice right now, or nil
+function Skynet_NeverChoose(spellId)
+  if Skynet_IsJumpSpell(spellId) then return "jump" end
+  if LOSCache["__refused__" .. tostring(spellId or "")] then return "refused this turn" end
+  return nil
+end
+
+function Skynet_ChoosableSpells(list)
+  local out = {}
+  for _, s in ipairs(list or {}) do
+    if not Skynet_NeverChoose(s) then out[#out + 1] = s end
+  end
+  return out
+end
+
+-- Cast the best attack Skynet can choose at its best target; a refused cast is noted and the next best choice tried.
+-- firstSpell: the choice already made (nil: choose now). actionLeft (optional): with no action left only a
+-- bonus-action choice is cast (pass #70). label: the log word. Returns the spell that went out and its target; or
+-- nil, why ("no_choice", "no_target", "no_action", "refused", "stopped") and the last spell looked at.
+function Skynet_CastBestAttack(enemyId, players, summonPairs, firstSpell, actionLeft, label)
+  local spell = firstSpell
+  for try = 1, Skynet_CastRetries do
+    if try > 1 or not spell then spell = Skynet.ChooseBestAction(enemyId) end
+    if not spell or Skynet_MobilityPattern(spell) or Skynet_NeedsPositionTarget(spell) then
+      return nil, (try > 1) and "refused" or "no_choice", spell
+    end
+    if actionLeft and actionLeft <= 0 and Skynet_SpellCostKind(spell, enemyId) ~= "bonus" then
+      log("  NO ACTION LEFT: not queuing " .. spell .. " — the action was already spent this turn")
+      return nil, "no_action", spell
+    end
+    local bt = PickBestTarget(enemyId, spell, players, summonPairs)
+    if not bt then return nil, "no_target", spell end
+    if try > 1 then
+      log("  NEXT CHOICE: " .. spell)
+      Skynet_StepBackIfInvisible(enemyId, players, spell)
+    end
+    log("  " .. tostring(label or "EXECUTING") .. ": " .. spell .. " -> " .. tostring(bt):sub(1, 40))
+    local ok, why = Skynet_UseSpellOnTarget(enemyId, bt, spell)
+    if ok then return spell, bt end
+    log("  CAST FAILED: " .. tostring(why))
+    if Skynet_StopRetryReasons[tostring(why)] then return nil, "stopped", spell end
+    Skynet_NoteRefusedCast(enemyId, spell, why)
+  end
+  return nil, "refused", spell
+end
+
+local function Skynet_ExecuteDirect(enemyId, players, summonPairs, actionLeft)
   local bestSpell = Skynet.ChooseBestAction(enemyId)
   -- PASS #60: no usable action from Skynet's own choice -> the base game AI takes over (no "any spell that reaches" scan).
   if not bestSpell then
@@ -7217,13 +8816,16 @@ local function Skynet_ExecuteDirect(enemyId, players, summonPairs)
     Skynet_MarkNoAttack(enemyId, "no attack reaches any target (Skynet's best option was only " .. bestSpell .. ")")
     return false
   end
-  local bestTarget = PickBestTarget(enemyId, bestSpell, players, summonPairs)
-  if bestTarget then
-    log("  EXECUTING: " .. bestSpell .. " -> " .. bestTarget:sub(1,40))
-    local ok, reason = Skynet_UseSpellOnTarget(enemyId, bestTarget, bestSpell)
-    if not ok then log("  CAST FAILED: " .. tostring(reason)) end
-    return true
+  -- PASS #94: a refused cast was "return true" here (the turn's action spent on nothing). Now the next best choice is
+  -- tried, and only a cast that went out counts.
+  local cast, castWhy, lastSpell = Skynet_CastBestAttack(enemyId, players, summonPairs, bestSpell, actionLeft, "EXECUTING")
+  if cast then return true end
+  if castWhy == "no_action" or castWhy == "stopped" then return false end
+  if castWhy ~= "no_target" then
+    Skynet_MarkNoAttack(enemyId, "every attack Skynet chose was refused (last: " .. tostring(lastSpell) .. ")")
+    return false
   end
+  bestSpell = lastSpell
   log("  NO TARGET for " .. bestSpell .. " — checking for self-buff")
   -- Only self-cast if the spell is a buff (healing, shield, etc.)
   local cat = ClassifySpell(bestSpell)
@@ -7235,8 +8837,8 @@ local function Skynet_ExecuteDirect(enemyId, players, summonPairs)
                      sl:find("reaction")
   if cat and cat.selfbuff > 0 and not isExcluded then
     log("  SELF-BUFF: " .. bestSpell)
-    Skynet_ExecuteUseSpell(enemyId, bestSpell, nil)
-    return true
+    -- PASS #78: only a cast that really went out counts; a refused one (e.g. SELF-CAST BLOCKED) is "no attack"
+    if Skynet_ExecuteUseSpell(enemyId, bestSpell, nil) then return true end
   end
   -- Not a buff — never self-attack; hand the turn to the base game AI (PASS #60)
   Skynet_MarkNoAttack(enemyId, "no valid target for " .. bestSpell)
@@ -7283,8 +8885,19 @@ local function Skynet_RepositionForBetterSpell(enemyId, players)
     end
   end
 
-  local nearestTarget, nearestDist = Skynet_FindNearestPlayer(enemyId, players)
+  local nearestTarget, nearestDist = Skynet_WalkTarget(enemyId, players)   -- PASS #97: the hazard planner's pick, else the nearest
   if not nearestTarget then return false end
+
+  -- PASS #88 (reported live: Wyll walked 9.4 m toward the goblins "Target_MainHandAttack barely out of range" and then
+  -- cast Eldritch Blast, which already reached from where he stood): never step closer when the attack Skynet is
+  -- about to use already reaches a valid target from here.
+  do
+    local already = Skynet.ChooseBestAction(enemyId)
+    if already and not Skynet_MobilityPattern(already) and PickBestTarget(enemyId, already, players) then
+      log("  REPOSITION SKIPPED: " .. already .. " already reaches a target from here")
+      return false
+    end
+  end
 
   -- Check if any non-mobility spells could become reachable after ~4m of movement
   -- PASS #53: this loop computed `hDist` directly off the raw `players` list and moved
@@ -7319,7 +8932,8 @@ local function Skynet_RepositionForBetterSpell(enemyId, players)
     local props = GetSpellProperties(curBest)
     if props and props.isMelee and nearestDist > 3 and nearestDist < 8 then
       log(string.format("  REPOSITION: stepping closer for melee (%.1fm away)", nearestDist))
-      return Skynet_MoveTowardPosition(enemyId, nearestTarget, nearestDist - 2.5)
+      -- PASS #102: 1.5 m short (was 2.5 m: right at a weapon's edge-to-edge reach, often just out of it)
+      return Skynet_MoveTowardPosition(enemyId, nearestTarget, nearestDist - 1.5)
     end
   end
 
@@ -7429,6 +9043,125 @@ local function FindLOSsafePosition(enemyId, players, moveDist)
   return nil
 end
 
+-- PASS #82: the SELF-PREPARE potion retreat (pass #37, gated by pass #81) never ran. It sits above FindLOSsafePosition
+-- in the file, so the name was a nil global there and pcall(FindLOSsafePosition, ...) always failed quietly. This
+-- global is defined after the local, so callers anywhere in the file reach it at run time. And because an out-of-sight
+-- spot needs every player 12+ m away, it is almost never found from melee range, so when there is none this steps
+-- moveDist straight away from the adjacent threats instead (hazard-free end point only). Returns x, y, z, how.
+function Skynet_FindRetreatSpot(enemyId, players, moveDist, threats)
+  local x, y, z = FindLOSsafePosition(enemyId, players, moveDist)
+  if x then return x, y, z, "out of sight" end
+  local eOk, ex, ey, ez = pcall(function() return Osi.GetPosition(enemyId) end)
+  if not eOk or type(ex) ~= "number" then return nil end
+  ey, ez = ey or 0, ez or 0
+  local ax, az, n = 0, 0, 0
+  for _, t in ipairs(threats or {}) do
+    local pid = tostring(type(t) == "table" and t.id or t)
+    local pOk, px, _, pz = pcall(function() return Osi.GetPosition(pid) end)
+    if pOk and type(px) == "number" then ax, az, n = ax + px, az + (pz or 0), n + 1 end
+  end
+  if n == 0 then return nil end
+  local dx, dz = ex - ax / n, ez - az / n
+  local len = math.sqrt(dx * dx + dz * dz)
+  if len < 0.1 then return nil end
+  local d = moveDist or 4.0
+  local tx, tz = ex + dx / len * d, ez + dz / len * d
+  if not Skynet_IsPositionSafe(tx, ey, tz) then return nil end
+  return tx, ey, tz, "away from the adjacent foe(s)"
+end
+
+-- PASS #81: no retreat that draws an opportunity attack (user rule, 2026-12-03). Reported: enemies attack and then walk
+-- away from the foe they just hit and eat the opportunity attack - even on the nautiloid, where Skynet's mind flayers
+-- attack the cambions and then retreat. Skynet_PostAttackEscape let a melee enemy walk off whenever its own risk
+-- estimate was low, and every ranged enemy always backed off 8 m. The rule now: leaving the reach of a foe who can
+-- take an opportunity attack (adjacent, not surprised, can see the enemy) is only done
+--   * by an enemy with exceptionally high AC, to bait the foe into wasting the reaction: every such foe needs a 16+ on
+--     the d20 to hit it (hit chance <= SkynetRetreat.BAIT_MAX_HIT, from the foe's Str/Dex and proficiency) - logged
+--     "POST-ATTACK BAIT";
+--   * after a Disengage: one already on it, or the enemy's own Disengage / Cunning Action / Nimble Escape spell if its
+--     cost is still free - "POST-ATTACK DISENGAGE";
+-- otherwise the enemy stays ("POST-ATTACK: staying — ..."). Ranged enemies follow the same rule; they still try
+-- their disable/push/melee options when they can't leave. Same rule for the retreat before a healing potion.
+SkynetRetreat = {
+  BAIT_MAX_HIT = 0.25,   -- the foe needs a 16+ on the d20
+}
+
+-- Chance (0..1) that foeId's opportunity attack hits enemyId, plus the AC and attack bonus used; nil if no AC.
+function Skynet_OAHitChance(enemyId, foeId)
+  local ac = nil
+  local eOk, e = pcall(function() return Ext.Entity.Get(resolveUuid(enemyId)) end)
+  if eOk and e then
+    local ok1, v1 = pcall(function() return e.Stats.ArmorClass end)
+    if ok1 and type(v1) == "number" and v1 > 0 then ac = v1 end
+    if not ac then
+      local ok2, v2 = pcall(function() return e.Resistances.AC end)
+      if ok2 and type(v2) == "number" and v2 > 0 then ac = v2 end
+    end
+  end
+  if not ac then return nil end
+  local f = resolveUuid(foeId)
+  local fOk, fe = pcall(function() return Ext.Entity.Get(f) end)
+  local function ability(name, idx)
+    local ok, v = pcall(function() return Osi.GetAbility(f, name) end)
+    if ok and type(v) == "number" and v > 0 then return v end
+    if fOk and fe then
+      local ok2, v2 = pcall(function() return fe.Stats.Abilities[idx] end)
+      if ok2 and type(v2) == "number" and v2 > 0 then return v2 end
+    end
+    return 10
+  end
+  local best = math.max(ability("Strength", 2), ability("Dexterity", 3))
+  local lvlOk, lvl = pcall(function() return Osi.GetLevel(f) end)
+  local prof = (lvlOk and type(lvl) == "number" and lvl > 0) and (2 + math.floor((lvl - 1) / 4)) or 2
+  local atk = math.floor((best - 10) / 2) + prof
+  local chance = (21 - (ac - atk)) / 20
+  return math.max(0.05, math.min(0.95, chance)), ac, atk
+end
+
+-- Adjacent foes that could take an opportunity attack if enemyId walked away.
+function Skynet_RetreatProvokers(enemyId, players)
+  local out = {}
+  for _, th in ipairs(GetAdjacentThreats(enemyId, players) or {}) do
+    if GetOpportunityAttackThreat(enemyId, th.id) > 0 then out[#out + 1] = th end
+  end
+  return out
+end
+
+-- "disengaged" (already safe to leave), "bait" (high AC: may leave on purpose) or nil, plus a detail for the log.
+function Skynet_RetreatVerdict(enemyId, provokers)
+  for _, st in ipairs({ "DISENGAGE", "DISENGAGED" }) do
+    local ok, has = pcall(function() return Osi.HasActiveStatus(enemyId, st) end)
+    if ok and has == 1 then return "disengaged", st end
+  end
+  local parts, habit = {}, false
+  for _, th in ipairs(provokers) do
+    local chance, ac, atk = Skynet_OAHitChance(enemyId, th.id)
+    if chance and chance <= SkynetRetreat.BAIT_MAX_HIT then
+      parts[#parts + 1] = string.format("%s needs %d+ vs AC %d", tostring(th.id):sub(1,20), ac - atk, ac)
+    else
+      -- PASS #83: a smart enemy knows this foe lets opportunity attacks go (SkynetReact.declinesOA)
+      local dOk, declines, why = false, false, nil
+      if SkynetReact and SkynetReact.declinesOA then dOk, declines, why = pcall(SkynetReact.declinesOA, enemyId, th.id) end
+      if not (dOk and declines) then return nil, nil end
+      habit = true
+      parts[#parts + 1] = tostring(why)
+    end
+  end
+  return habit and "declines" or "bait", table.concat(parts, ", ")
+end
+
+-- The enemy's own Disengage-type spell (Disengage, Cunning Action / Nimble Escape variants, Tumble), or nil.
+function Skynet_FindDisengageSpell(enemyId)
+  local found = nil
+  for _, sp in ipairs(GetEnemyAvailableSpells(enemyId) or {}) do
+    local sl = string.lower(sp or "")
+    if sl:find("disengage", 1, true) or sl:find("tumble", 1, true) then
+      if not found or sl:find("bonus", 1, true) or sl:find("cunning", 1, true) or sl:find("nimble", 1, true) then found = sp end
+    end
+  end
+  return found
+end
+
 -- Post-attack escape: only move out of LOS if no adjacent threats
 -- `remainingAction`/`remainingBonusAction` (pass #42): the caller's OWN turn-resource ledger
 -- (Skynet_AITurn's locals of the same name), passed in by value so this function's own
@@ -7440,6 +9173,10 @@ end
 -- anything — a real gap, confirmed via direct code reading after a user-forwarded, technically
 -- precise bug report (Nexus comment, see pass #42).
 local function Skynet_PostAttackEscape(enemyId, players, remainingAction, remainingBonusAction)
+  if Skynet_TieStays and Skynet_TieStays(enemyId) then   -- PASS #84
+    log("  POST-ATTACK: staying by the party member it is tying up")
+    return
+  end
   local spentCost = nil
 
   -- Resolve a spell's real action-economy cost type ("action"/"bonus"/nil-for-unknown-or-free)
@@ -7483,20 +9220,11 @@ local function Skynet_PostAttackEscape(enemyId, players, remainingAction, remain
   if not ex then return end
 
   -- Check if this is a ranged character
+  -- PASS #102: an archer is what Skynet_IsRangedFighter says (see Skynet_MoveToward): since #101 the spell scan here
+  -- made everyone with a bow in the ranged slot back off 8 m after every attack.
   local isRangedChar = false
-  local enemySpells = GetEnemyAvailableSpells(enemyId) or {}
-  for _, sp in ipairs(enemySpells) do
-    local spProps = GetSpellProperties(sp, enemyId)
-    if spProps and spProps.isRanged and not spProps.isMelee then
-      isRangedChar = true
-      break
-    end
-  end
-  -- Pure weapon-attackers with no real spellbook fall back to their actual equipped weapon.
-  if not isRangedChar then
-    local weaponInfo = Skynet_GetCasterWeaponRangeInfo(enemyId)
-    if weaponInfo and weaponInfo.isRanged then isRangedChar = true end
-  end
+  local weaponInfo = Skynet_GetCasterWeaponRangeInfo(enemyId)
+  if weaponInfo and weaponInfo.isRanged then isRangedChar = true end
 
   local visible = false
   for _, p in ipairs(players) do
@@ -7554,11 +9282,40 @@ local function Skynet_PostAttackEscape(enemyId, players, remainingAction, remain
     end
   end
 
+  -- PASS #81: leaving a foe's reach draws an opportunity attack - only for a high-AC bait or after a Disengage.
+  local mayLeave, disengagedNow = true, false
+  local provokers = Skynet_RetreatProvokers(enemyId, players)
+  if #provokers > 0 then
+    local verdict, detail = Skynet_RetreatVerdict(enemyId, provokers)
+    if verdict == "bait" then
+      log("  POST-ATTACK BAIT: " .. tostring(enemyId):sub(1,30) .. " is hard to hit (" .. tostring(detail) ..
+          ") — walks out of reach to draw the opportunity attack")
+    elseif verdict == "disengaged" then
+      log("  POST-ATTACK: " .. tostring(enemyId):sub(1,30) .. " is already disengaged (" .. tostring(detail) .. ") — free to move away")
+    elseif verdict == "declines" then   -- PASS #83
+      log("  POST-ATTACK HABIT: " .. tostring(enemyId):sub(1,30) .. " knows " .. tostring(detail) .. " — moves away")
+    else
+      local dSpell = Skynet_FindDisengageSpell(enemyId)
+      local dCost = dSpell and resolveSpellCostType(dSpell)
+      if dSpell and canAffordCost(dCost) and Skynet_ExecuteUseSpell(enemyId, dSpell, nil) then
+        spentCost = dCost
+        disengagedNow = true
+        log("  POST-ATTACK DISENGAGE: " .. tostring(enemyId):sub(1,30) .. " uses " .. dSpell .. " (" .. tostring(dCost) ..
+            ") before moving away from " .. #provokers .. " adjacent foe(s)")
+      else
+        mayLeave = false
+        log("  POST-ATTACK: staying — moving away from " .. #provokers .. " adjacent foe(s) would draw an opportunity attack (not hard to hit" ..
+            (dSpell and (", " .. dSpell .. " not affordable") or ", no Disengage") .. ")")
+        if not isRangedChar then return spentCost end
+      end
+    end
+  end
+
   -- Ranged characters always try to create distance after attacking
   if isRangedChar then
     -- Check for adjacent threats — try to disable them first
     local adjThreats = GetAdjacentThreats(enemyId, players)
-    if #adjThreats > 0 then
+    if #adjThreats > 0 and not disengagedNow then   -- PASS #81: after a Disengage it just leaves
       local worstT = adjThreats[1].id
       local handled = false
 
@@ -7623,6 +9380,8 @@ local function Skynet_PostAttackEscape(enemyId, players, remainingAction, remain
         end
       end
     end
+    -- PASS #81: still in reach of a foe and no Disengage / not a bait -> no back-off
+    if not mayLeave then return spentCost end
     -- Flee from nearest player
     local nearestTarget, nearestDist = Skynet_FindNearestPlayer(enemyId, players)
     if nearestTarget then
@@ -7722,6 +9481,92 @@ local function Skynet_GetRealActionPoints(uuid)
     return actionPoints, bonusActionPoints
 end
 
+-- PASS #89: Skynet's casts are forced (Osi.UseSpell...), and a forced cast does not spend the caster's real Action /
+-- Bonus Action. The "base" archetype Skynet sets while it holds a turn doesn't stop the base game AI either, so the
+-- base AI spent those still-unspent actions on top of Skynet's (Grove raid 2026-12-04: a goblin cast Acid Splash for
+-- Skynet and then Ray of Sickness of its own at Wyll; a goblin Enraged twice and attacked; a bugbear Dashed and
+-- attacked) - every enemy Skynet played got close to two turns. Lowers the engine's real ActionPoint /
+-- BonusActionPoint to what Skynet's own ledger says is left (never raises them). Returns how many of each it took.
+function Skynet_SpendRealActionPoints(uuid, actionLeft, bonusLeft)
+  local tookA, tookB = 0, 0
+  pcall(function()
+    local entity = Ext.Entity.Get(uuid)
+    if not entity or not entity.ActionResources or not entity.ActionResources.Resources then return end
+    local changed = false
+    for resourceGuid, entries in pairs(entity.ActionResources.Resources) do
+      local okDef, def = pcall(function() return Ext.StaticData.Get(resourceGuid, "ActionResource") end)
+      local name = okDef and def and def.Name
+      local left = (name == "ActionPoint" and actionLeft) or (name == "BonusActionPoint" and bonusLeft) or nil
+      if left ~= nil then
+        left = math.max(0, left)
+        local total = 0
+        for _, entry in ipairs(entries or {}) do total = total + (entry.Amount or 0) end
+        local excess = total - left
+        -- the extra amount sits in the last entries; take it from the end
+        for i = #(entries or {}), 1, -1 do
+          if excess <= 0 then break end
+          local entry = entries[i]
+          local take = math.min(entry.Amount or 0, excess)
+          if take > 0 then
+            entry.Amount = (entry.Amount or 0) - take
+            excess = excess - take
+            changed = true
+            if name == "ActionPoint" then tookA = tookA + take else tookB = tookB + take end
+          end
+        end
+      end
+    end
+    if changed then entity:Replicate("ActionResources") end
+  end)
+  if tookA > 0 or tookB > 0 then
+    SkynetSpent = SkynetSpent or {}
+    local k = resolveUuid(uuid)
+    local rec = SkynetSpent[k] or { a = 0, b = 0 }
+    rec.a, rec.b = rec.a + tookA, rec.b + tookB
+    SkynetSpent[k] = rec
+    log(string.format("  SPEND: %s - took %s action / %s bonus action the forced casts left unspent (Skynet used them), so the base game AI can't use them again",
+      tostring(uuid):sub(1, 40), tostring(tookA), tostring(tookB)))
+  end
+  return tookA, tookB
+end
+
+-- PASS #89: give back what Skynet_SpendRealActionPoints took this turn (a status dropped Skynet's queue before any of
+-- its casts started and the base game AI plays the turn instead - PASS #77). Never above the resource's maximum.
+function Skynet_RefundRealActionPoints(uuid)
+  local k = resolveUuid(uuid)
+  local rec = SkynetSpent and SkynetSpent[k]
+  if not rec then return 0, 0 end
+  SkynetSpent[k] = nil
+  local gaveA, gaveB = 0, 0
+  pcall(function()
+    local entity = Ext.Entity.Get(k)
+    if not entity or not entity.ActionResources or not entity.ActionResources.Resources then return end
+    local changed = false
+    for resourceGuid, entries in pairs(entity.ActionResources.Resources) do
+      local okDef, def = pcall(function() return Ext.StaticData.Get(resourceGuid, "ActionResource") end)
+      local name = okDef and def and def.Name
+      local give = (name == "ActionPoint" and rec.a) or (name == "BonusActionPoint" and rec.b) or 0
+      for _, entry in ipairs(entries or {}) do
+        if give <= 0 then break end
+        local room = math.max(0, (entry.MaxAmount or 0) - (entry.Amount or 0))
+        local add = math.min(room, give)
+        if add > 0 then
+          entry.Amount = (entry.Amount or 0) + add
+          give = give - add
+          changed = true
+          if name == "ActionPoint" then gaveA = gaveA + add else gaveB = gaveB + add end
+        end
+      end
+    end
+    if changed then entity:Replicate("ActionResources") end
+  end)
+  if gaveA > 0 or gaveB > 0 then
+    log(string.format("  SPEND: %s - gave back %s action / %s bonus action (Skynet's queued casts were dropped before any started)",
+      k:sub(1, 40), tostring(gaveA), tostring(gaveB)))
+  end
+  return gaveA, gaveB
+end
+
 -- ==================== FULL CONTROL: SKYNET ENDS ITS OWN TURN ====================
 -- Skynet_AITurn plans a whole turn in one go (~200 ms) and queues every action with the engine; the engine
 -- then plays them out one after another over many seconds. The old onTurnStarted gave control back to the
@@ -7743,8 +9588,10 @@ local SkynetFC = {
   IDLE_MS = 20000,
   MAX_MS = 90000,
   GRACE_MS = 12000,  -- after the hand-back: how long the base AI gets to finish the turn before Skynet ends it
+  HANDBACK_MAX_MS = 45000,  -- PASS #90: ...but while it keeps casting or walking it gets up to this long in total
   KEEP_SETTLE_MS = 2500,      -- PASS #62: leftovers kept by Skynet: quiet this long after its last cast -> end the turn
   KEEP_FIRST_CAST_MS = 6000,  -- PASS #62: ...but give a queued first cast this long to start before calling it quiet
+  SURPRISE_WAIT_MS = 5000,    -- PASS #76: SURPRISED landed mid-turn: how long a resist roll gets before the turn ends
   completed = {},  -- enemyId -> true once Skynet_AITurn ran to its normal end this turn
   ledger = {},     -- enemyId -> { spentAction, spentBonus, action, bonus } as Skynet's ledger ended
   watch = {},      -- enemyId -> watch record while Skynet waits for its queued actions
@@ -7779,6 +9626,23 @@ end
 -- ended the turn GRACE_MS later, Skynet ends it.
 function SkynetFC.handBack(enemyId, w, why)
   if w.handedBack then return end
+  -- PASS #105: the base game AI cast an Action Surge while Skynet held this turn: Skynet plays that extra action itself
+  -- instead of handing it over (SkynetSurge). A re-plan that finds nothing in reach hands the turn over below as usual.
+  if SkynetSurge and SkynetSurge.pendingFor(enemyId) then
+    local okS, res = pcall(SkynetSurge.takeBack, enemyId,
+      "the base game AI cast " .. tostring(SkynetSurge.pendingFor(enemyId)) .. " while Skynet held the turn", w)
+    if okS and res == "replanned" then return end
+  end
+  -- PASS #104: kill guard (SkynetKillGuard.lua, MCM EndTurnAfterKill, off by default). This character killed someone
+  -- this turn and has only movement left: end the turn instead of handing that movement to the base game AI (Grove
+  -- raid, 2026-12-11: the game died ~3 s after an NPC's kill while the base game AI had only movement left to plan).
+  if SkynetKillGuard and SkynetKillGuard.endInsteadOfHandBack then
+    local okK, endWhy = pcall(SkynetKillGuard.endInsteadOfHandBack, enemyId)
+    if okK and endWhy then
+      SkynetFC.endTurnNow(enemyId, endWhy)
+      return
+    end
+  end
   w.handedBack = SkynetFC.nowMs()
   log("  HAND BACK: " .. tostring(enemyId):sub(1,40) .. " (" .. why .. ") — the base game AI may finish the turn; Skynet ends it itself if it is not over in " ..
       math.floor(SkynetFC.GRACE_MS / 1000) .. " s")
@@ -7791,11 +9655,49 @@ end
 
 function SkynetFC.watchTurn(enemyId, w)
   if SkynetFC.watch[enemyId] ~= w then return end   -- superseded, or the turn already ended
+  -- PASS #79: a reaction prompt is waiting for the player: nothing times out until it is answered
+  if SkynetFC.promptPaused and SkynetFC.promptPaused() then
+    Ext.Timer.WaitFor(SkynetFC.POLL_MS, function() SkynetFC.watchTurn(enemyId, w) end)
+    return
+  end
   local t = SkynetFC.nowMs()
 
+  -- PASS #76: SURPRISED landed after Skynet queued this turn (see SkynetFC.surprised). Nothing else happens while it
+  -- is on; if it is still on after SURPRISE_WAIT_MS the turn ends. A resist roll that removes it sooner makes the
+  -- StatusRemoved listener replace this watch with a freshly planned turn. PASS #100: a turn that STARTS surprised is
+  -- no longer held here at all (the whole turn goes to the base game AI) — this only covers SURPRISED landing mid-turn.
+  if w.surprisedAt then
+    -- as long as NoFastTravel's resist rolls are still going (SkynetSurprise.deadline), wait for them; a finished
+    -- chain ends the hold at once.
+    local deadline, why = w.surprisedAt + SkynetFC.SURPRISE_WAIT_MS, nil
+    if SkynetSurprise and SkynetSurprise.deadline then
+      local okD, d, dWhy = pcall(SkynetSurprise.deadline, enemyId, w)
+      if okD and d then deadline, why = d, dWhy end
+    end
+    if t >= deadline then
+      SkynetFC.endTurnNow(enemyId, why or "surprised — SURPRISED landed after Skynet queued the turn")
+      return
+    end
+    Ext.Timer.WaitFor(SkynetFC.POLL_MS, function() SkynetFC.watchTurn(enemyId, w) end)
+    return
+  end
+
   if w.handedBack then
-    if t - w.handedBack >= SkynetFC.GRACE_MS then
-      SkynetFC.endTurnNow(enemyId, "the base game AI had not finished the turn " .. math.floor(SkynetFC.GRACE_MS / 1000) .. " s after the hand-back")
+    -- PASS #90 (Grove raid 2026-12-04, Zevlor 30+ m from every goblin): the 12 s ran from the hand-back, so a base AI
+    -- still walking toward far-off foes had its turn ended under it. Now it is 12 s with no cast and no step; a
+    -- turn that keeps going is still ended HANDBACK_MAX_MS after the hand-back.
+    local okH, hx, _, hz = pcall(function() return Osi.GetPosition(enemyId) end)
+    if okH and hx ~= nil and hz ~= nil then
+      if w.hbx ~= nil and (math.abs(hx - w.hbx) + math.abs(hz - w.hbz)) > 0.25 then w.hbMovedAt = t end
+      w.hbx, w.hbz = hx, hz
+    end
+    local lastBusy = math.max(w.handedBack, w.lastActivity or 0, w.hbMovedAt or 0)
+    if t - lastBusy >= SkynetFC.GRACE_MS then
+      SkynetFC.endTurnNow(enemyId, "the base game AI did nothing (no cast, no step) for " .. math.floor(SkynetFC.GRACE_MS / 1000) ..
+        " s after the hand-back" .. (lastBusy > w.handedBack and " / its last action" or ""))
+      return
+    elseif t - w.handedBack >= (SkynetFC.HANDBACK_MAX_MS or 45000) then
+      SkynetFC.endTurnNow(enemyId, "the base game AI was still going " .. math.floor((SkynetFC.HANDBACK_MAX_MS or 45000) / 1000) .. " s after the hand-back")
       return
     end
     Ext.Timer.WaitFor(SkynetFC.POLL_MS, function() SkynetFC.watchTurn(enemyId, w) end)
@@ -7812,12 +9714,18 @@ function SkynetFC.watchTurn(enemyId, w)
     w.px, w.pz = x, z
   end
 
+  -- PASS #84: a planned grapple: keep the turn open until Gray's Bondage has cast its bonus-action tie-up
+  if Skynet_TieHold and Skynet_TieHold(enemyId, t) then
+    Ext.Timer.WaitFor(SkynetFC.POLL_MS, function() SkynetFC.watchTurn(enemyId, w) end)
+    return
+  end
+
   -- PASS #62: leftovers kept by Skynet. Don't wait for the engine's action points to read "drained" (that reading
   -- can stay flat all turn) — once Skynet's own casts have started and gone quiet, end the turn before the base
   -- game AI starts on the leftovers.
   if w.keep then
-    local firstCastDue = w.sawCast or not w.queuedSomething or (t - w.startedAt) >= SkynetFC.KEEP_FIRST_CAST_MS
-    if firstCastDue and w.nInflight == 0 and (t - w.lastResolved) >= SkynetFC.KEEP_SETTLE_MS then
+    local firstCastDue = w.sawCast or w.walkOnly or not w.queuedSomething or (t - w.startedAt) >= SkynetFC.KEEP_FIRST_CAST_MS
+    if firstCastDue and w.nInflight == 0 and (t - w.lastResolved) >= (w.settleMs or SkynetFC.KEEP_SETTLE_MS) then
       SkynetFC.endTurnNow(enemyId, "Skynet's actions are done; the leftovers stay with Skynet")
       return
     elseif t - w.lastActivity >= SkynetFC.IDLE_MS or t - w.startedAt >= SkynetFC.MAX_MS then
@@ -7830,10 +9738,19 @@ function SkynetFC.watchTurn(enemyId, w)
 
   local ledger = SkynetFC.ledger[enemyId] or {}
   local realA, realB = Skynet_GetRealActionPoints(enemyId)
+  -- PASS #105: ...except the action of an Action Surge the base game AI cast while Skynet holds the turn - Skynet plays
+  -- that one at the hand-back (SkynetSurge).
+  local surgeA = SkynetSurge and SkynetSurge.heldAction(enemyId) or 0
+  -- PASS #89: an action that appears while Skynet still holds the turn (e.g. a queued Action Surge resolving, whose
+  -- extra action Skynet's plan already used) is taken back too, so the base game AI doesn't get it on top.
+  if Skynet_SpendRealActionPoints and realA ~= nil and realB ~= nil and ledger.action ~= nil and (realA > ledger.action + surgeA or realB > (ledger.bonus or 0)) then
+    Skynet_SpendRealActionPoints(enemyId, ledger.action + surgeA, ledger.bonus or 0)
+    realA, realB = Skynet_GetRealActionPoints(enemyId)
+  end
   local readable = realA ~= nil and realB ~= nil
   local drained = true
   if readable then
-    if (ledger.spentAction or 0) > 0 and realA > (ledger.action or 0) then drained = false end
+    if (ledger.spentAction or 0) > 0 and realA > (ledger.action or 0) + surgeA then drained = false end
     if (ledger.spentBonus or 0) > 0 and realB > (ledger.bonus or 0) then drained = false end
   end
   local settle = readable and SkynetFC.SETTLE_MS or (SkynetFC.SETTLE_MS * 3)
@@ -7852,16 +9769,27 @@ end
 
 -- Called right after Skynet_AITurn ran to its normal end. Keeps Skynet in control and ends the turn
 -- itself once the queued actions are done (within a couple of seconds if nothing was queued at all).
-function SkynetFC.finishWhenDone(enemyId)
+function SkynetFC.finishWhenDone(enemyId, fallback)
   local t = SkynetFC.nowMs()
   local w = { startedAt = t, lastActivity = t, lastResolved = t, inflight = {}, nInflight = 0 }
   -- PASS #62: the base game AI misused this enemy's leftovers before -> Skynet keeps them and ends the turn itself
   -- (not when Skynet had no attack at all this turn: pass #60 still hands that turn to the base game AI).
+  -- PASS #68: an origin companion outside the party is always kept, attack or not (see Skynet_KeepsWholeTurn).
   local key = resolveUuid(enemyId)
-  local keepWhy = Skynet_KeepsLeftovers and Skynet_KeepsLeftovers(enemyId)
-  if keepWhy and not (Skynet_NoAttackHandOff and Skynet_NoAttackHandOff[key]) then
-    w.keep = keepWhy
+  local wholeWhy = Skynet_KeepsWholeTurn and Skynet_KeepsWholeTurn(enemyId)
+  local keepWhy = wholeWhy or (Skynet_KeepsLeftovers and Skynet_KeepsLeftovers(enemyId))
+  -- PASS #97: a melee fighter held back from walking into a hazard: the base game AI would walk straight in
+  if not keepWhy and Skynet_HazardHoldTurn and Skynet_HazardHoldTurn[key] then keepWhy = Skynet_HazardHoldTurn[key] end
+  if Skynet_HazardHoldTurn then Skynet_HazardHoldTurn[key] = nil end
+  if keepWhy and (wholeWhy or not (Skynet_NoAttackHandOff and Skynet_NoAttackHandOff[key])) then
+    w.keep = wholeWhy and ("is " .. wholeWhy) or keepWhy
     w.queuedSomething = Skynet_TurnQueued and Skynet_TurnQueued[key] and true or false
+    -- the fallback: no cast is coming, so the turn ends once the walk (if any) has stopped; with nothing queued it
+    -- ends after a short quiet spell, not the usual 2.5 s
+    if fallback then
+      w.walkOnly = true
+      if not w.queuedSomething then w.settleMs = 800 end
+    end
   end
   SkynetFC.watch[enemyId] = w
   if w.keep then
@@ -7887,6 +9815,8 @@ function SkynetFC.castStarted(caster, storyActionId)
 end
 
 function SkynetFC.castResolved(caster, storyActionId)
+  -- PASS #79 fallback: a cast resolving means the game has moved on, so no prompt is still open
+  if SkynetFC.prompt and SkynetFC.promptEnded then SkynetFC.promptEnded("the game moved on: a cast resolved") end
   local w = SkynetFC.watch[resolveUuid(caster)]
   if not w then return end
   local sid = tostring(storyActionId or "")
@@ -7903,8 +9833,1151 @@ function SkynetFC.turnEnded(character)
   local key = resolveUuid(character)
   local w = SkynetFC.watch[key]
   SkynetFC.watch[key] = nil
+  if SkynetFC.cantAct then SkynetFC.cantAct[key] = nil end   -- PASS #77
   -- The engine ended the turn before Skynet handed it back: the enemy must not be left without an archetype.
   if w and not w.handedBack then Skynet_ReleaseBaseAI(key) end
+end
+
+-- PASS #104: for the kill guard (SkynetKillGuard.lua): does Skynet itself still hold this character's turn - its watch
+-- is running and has not handed the rest back? While it holds, the engine's action points already read 0 for casts
+-- Skynet queued but hasn't played yet (PASS #89), so the guard must not end that turn; it acts at the hand-back.
+-- The watch is keyed by the raw Osiris string; another spelling of the same character is matched by its GUID.
+function Skynet_HoldsTurn(uuid)
+  local s = resolveUuid(uuid)
+  if s == "" then return false end
+  local w = SkynetFC.watch[s]
+  if not w then
+    local g = s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$")
+    if g then
+      for k, v in pairs(SkynetFC.watch) do
+        if tostring(k):match("(%x+%-%x+%-%x+%-%x+%-%x+)$") == g then w = v break end
+      end
+    end
+  end
+  return w ~= nil and not w.handedBack
+end
+
+-- ==================== PASS #105: THE BASE GAME AI'S ACTION SURGE IS PLAYED BY SKYNET ====================
+-- User, 2026-12-11: NPCs "use action surge or heroic action surge ... then they end their turn and they don't actually
+-- use the extra action for anything". Grove raid, 17:09 session: Skynet played the robbed adventurer's turn (Shield of
+-- Cover, Hand Volley), spent his action and bonus action (#89) and handed the rest back; 11 s later the base game AI
+-- cast Heroic Action Surge (free, +1 action), did nothing with it for 12 s and the hand-back watch ended the turn. In
+-- the saved fights 80 of 163 NPC surges were followed by no other cast by that character. A surge Skynet casts itself
+-- is fine (its plan spends the extra action, #88); the base game AI's were not:
+--   * after the hand-back nobody played the extra action unless the base game AI happened to;
+--   * while Skynet held the turn the base game AI can act too (PAUSED is not a status in this game: Osiris logs the
+--     ApplyStatus call, never a StatusApplied), a surge is free, and the #89 spend-down took the new action away.
+-- Now a surge the base game AI casts on a turn Skynet is playing hands the turn back to Skynet once the extra action
+-- shows and the character is neither casting nor walking. Skynet plans it like any turn (actedThisTurn cleared,
+-- onTurnStarted again, as in the #63 take-back): its best attack within the movement the turn has left (SkynetMove keeps
+-- the turn's ledger), or support; nothing in reach -> the rest goes back to the base game AI, with a fresh 12 s. During
+-- the hold that action is left alone and Skynet takes the turn back at the hand-back instead of handing it over.
+-- Not for Skynet's own surges (SkynetOncePerTurn.note and the looted-gear path mark them), not when the base game AI
+-- already used the action, not on turns Skynet keeps whole (#62/#68), once per turn. A character that surged this turn
+-- never surges again that turn, and a base game AI surge counts in Skynet's own once-per-rest record
+-- (Skynet_MarkLimitedSpellUsed - Skynet doesn't read the engine's cooldowns), so Skynet doesn't cast that one again.
+-- What belongs to one hold (a surge waiting for the hand-back, a take-back being waited for) lives on that SkynetFC
+-- watch (w.surgePending / w.surgeWaiting / w.surgeShown), so it can't outlive it. Records are keyed by GUID: the same
+-- character comes as "Name_GUID" or a bare GUID, and Skynet's own surge must never be taken for the base game AI's.
+-- PASS #106 (user, 2026-12-12: "Yes, add it now"): the same on a turn the base game AI plays from the start - Skynet
+-- handed the whole turn over at once (no visible target, no attack reaches anyone (#60), stuck, a hidden target...) or
+-- never had it (a game loaded mid-turn fires no TurnStarted). Such a turn has no SkynetFC watch, so its wait lives on
+-- the character's own record (r.obs, counting its casts in flight from the UsingSpell/CastSpell feeds), Skynet "takes
+-- the turn over" the same way, and SkynetMove reads the turn's movement off the real Movement resource when Skynet has
+-- no ledger from this turn. Same exclusions as #105, plus the Apostle encounter's necromites (the base game AI's).
+SkynetSurge = {
+  POLL_MS = 250,        -- after the surge resolved: how often to look for its action
+  SHOW_MS = 4000,       -- no extra action on the character by then -> leave it
+  MAX_WAIT_MS = 15000,  -- the base game AI still casting or walking this long after the surge -> leave it
+  turn = {},            -- GUID -> { own = {spell = true}, surged, takenBack, obs } for the current turn
+  replanning = {},      -- GUID -> true while Skynet re-plans the turn (SkynetMove keeps the turn's ledger)
+  onTurnStarted = nil,  -- Skynet's turn planner (set by Skynet_RegisterAllOsirisListeners)
+}
+
+function SkynetSurge.isSurge(spell)
+  return string.lower(tostring(spell or "")):find("actionsurge", 1, true) ~= nil
+end
+
+-- The character's GUID ("Name_GUID" and "GUID" are the same character).
+function SkynetSurge.key(uuid)
+  local s = resolveUuid(uuid)
+  return s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$") or s
+end
+
+-- The SkynetFC watch for this character and the key it is filed under (the TurnStarted spelling); nil and the
+-- character's own spelling when there is none.
+function SkynetSurge.watchOf(uuid)
+  local s = resolveUuid(uuid)
+  if SkynetFC.watch[s] then return SkynetFC.watch[s], s end
+  local g = SkynetSurge.key(s)
+  for k, v in pairs(SkynetFC.watch) do
+    if SkynetSurge.key(k) == g then return v, k end
+  end
+  return nil, s
+end
+
+function SkynetSurge.rec(uuid, create)
+  local key = SkynetSurge.key(uuid)
+  if key == "" then return nil end
+  local r = SkynetSurge.turn[key]
+  if not r and create then
+    r = { own = {} }
+    SkynetSurge.turn[key] = r
+  end
+  return r
+end
+
+-- Skynet queued this surge itself: its own plan spends the extra action.
+function SkynetSurge.noteOwn(caster, spell)
+  local r = SkynetSurge.rec(caster, true)
+  if r then r.own[tostring(spell)] = true end
+end
+
+-- The surge this character already used (or Skynet queued) this turn, or nil.
+function SkynetSurge.surgedThisTurn(caster)
+  local r = SkynetSurge.rec(caster, false)
+  if not r then return nil end
+  return r.surged or next(r.own)
+end
+
+-- The base game AI's surge Skynet keeps for itself while it holds the turn (played at the hand-back), or nil.
+function SkynetSurge.pendingFor(uuid)
+  local w = SkynetSurge.watchOf(uuid)
+  return w and not w.handedBack and w.surgePending or nil
+end
+
+-- How many actions the #89 spend-down leaves alone for that surge (0 or 1).
+function SkynetSurge.heldAction(uuid)
+  return SkynetSurge.pendingFor(uuid) and 1 or 0
+end
+
+-- PASS #106: the casts of a character whose surge wait lives on its own record (a turn with no SkynetFC watch to count
+-- them): UsingSpell starts one, CastSpell resolves it (matched by story action id, as SkynetFC does).
+function SkynetSurge.castStarted(caster, storyActionId)
+  local r = SkynetSurge.rec(caster, false)
+  local h = r and r.obs
+  if not (h and h.surgeWaiting) then return end
+  local sid = tostring(storyActionId or "")
+  if sid ~= "" and not h.inflight[sid] then
+    h.inflight[sid] = true
+    h.nInflight = h.nInflight + 1
+  end
+end
+
+function SkynetSurge.castResolved(caster, storyActionId)
+  local r = SkynetSurge.rec(caster, false)
+  local h = r and r.obs
+  if not h then return end
+  local sid = tostring(storyActionId or "")
+  if sid ~= "" and h.inflight[sid] then
+    h.inflight[sid] = nil
+    h.nInflight = h.nInflight - 1
+  end
+end
+
+-- TurnEnded: forget that character's turn. CombatEnded (no uuid): forget whoever is no longer in a fight (another
+-- fight may still be going: a character in it keeps its record, e.g. a surge Skynet queued).
+function SkynetSurge.reset(uuid)
+  if uuid ~= nil then
+    local key = SkynetSurge.key(uuid)
+    if key ~= "" then SkynetSurge.turn[key] = nil end
+    return
+  end
+  for key in pairs(SkynetSurge.turn) do
+    local ok, combat = pcall(function() return Osi.CombatGetGuidFor(key) end)
+    if not (ok and combat and combat ~= "") then SkynetSurge.turn[key] = nil end
+  end
+end
+
+-- The engine is still on this character's turn: TurnBased first, the Osiris combat queries as a fallback.
+function SkynetSurge.isActiveTurn(uuid)
+  local okT, active = pcall(function()
+    local e = Ext.Entity.Get(uuid)
+    return e and e.TurnBased and e.TurnBased.IsActiveCombatTurn
+  end)
+  if okT and active ~= nil then return active == true end
+  local okC, combat = pcall(function() return Osi.CombatGetGuidFor(uuid) end)
+  if not (okC and combat and combat ~= "") then return false end
+  local okA, cur = pcall(function() return Osi.CombatGetActiveEntity(combat) end)
+  return okA and cur ~= nil and cur ~= "" and SkynetSurge.key(cur) == SkynetSurge.key(uuid)
+end
+
+-- Why Skynet can't take this turn back now, or nil.
+function SkynetSurge.blocked(key, w)
+  if not SkynetSurge.onTurnStarted then return "Skynet's turn planner is not registered" end
+  if not SkynetSurge.isActiveTurn(key) then return "its turn is over" end
+  if Skynet_PlayerControlledReason and Skynet_PlayerControlledReason(key) then return "the player controls it" end
+  if w and w.keep then return "Skynet keeps this whole turn" end
+  if ShouldBaseGameControl(key) or IsSurprised(key) or IsDowned(key) then
+    return "it can't act normally (base game control)"
+  end
+  if IsNecromite(key) then return "a necromite: the Apostle encounter is the base game AI's" end   -- PASS #106
+  return nil
+end
+
+-- Skynet takes the turn back to play the extra action. Returns "replanned" (Skynet planned and holds the turn again),
+-- "handedOff" (the re-plan left the rest to the base game AI: nothing in reach), or nil and why not.
+function SkynetSurge.takeBack(uuid, why)
+  local r = SkynetSurge.rec(uuid, true)
+  if not r then return nil, "no character" end
+  if r.takenBack then return nil, "already taken back this turn" end
+  local w, wkey = SkynetSurge.watchOf(uuid)
+  local h = w or r.obs   -- PASS #106: a turn the base game AI plays from the start has no watch: the wait's own record
+  local a = Skynet_GetRealActionPoints(wkey)
+  local stop = SkynetSurge.blocked(wkey, w)
+  if not stop and (a or 0) < 1 then stop = "no action left on it (" .. tostring(a) .. ")" end
+  if not stop and h and (h.nInflight or 0) > 0 then stop = "a cast is still in flight" end
+  if h then h.surgePending, h.surgeWaiting = nil, nil end
+  if stop then
+    log("  SURGE: no take-back for " .. wkey:sub(1, 40) .. " — " .. stop)
+    return nil, stop
+  end
+  r.takenBack = true
+  log("  SURGE TAKE BACK: " .. wkey:sub(1, 40) .. " — " .. tostring(why) ..
+      "; Skynet takes the turn back to use the extra action (action=" .. tostring(a) .. ")")
+  actedThisTurn[wkey] = nil
+  actedThisTurn[resolveUuid(uuid)] = nil
+  local g = SkynetSurge.key(uuid)
+  SkynetSurge.replanning[g] = true
+  local ok, err = pcall(SkynetSurge.onTurnStarted, wkey)
+  SkynetSurge.replanning[g] = nil
+  if not ok then
+    log("  SURGE TAKE BACK failed: " .. tostring(err))
+    pcall(Skynet_ReleaseBaseAI, wkey)
+  end
+  local now = SkynetSurge.watchOf(wkey)
+  if now ~= nil and now ~= w then return "replanned" end
+  -- nothing queued: the base game AI has the rest of the turn; the old watch (if any) carries on with a fresh 12 s
+  if w then w.lastActivity = SkynetFC.nowMs() end
+  return "handedOff"
+end
+
+-- After the base game AI's surge resolved on a turn Skynet handed back (or, PASS #106, `base`: a turn the base game AI
+-- plays from the start): wait until the extra action shows and the character is neither casting nor walking (the base
+-- game AI may be using it), then take the turn back.
+function SkynetSurge.waitThenTakeBack(key, spell, since, lastPos, base)
+  local h
+  if base then
+    local r = SkynetSurge.rec(key, false)
+    h = r and r.obs
+    if not (h and h.surgeWaiting) then return end   -- the turn ended, or this wait already ended
+    if SkynetSurge.watchOf(key) then                  -- Skynet holds the turn now: nothing to take over
+      h.surgeWaiting = nil
+      return
+    end
+  else
+    h = SkynetSurge.watchOf(key)
+    -- the turn ended, Skynet holds it again (a new watch), or this wait already ended
+    if not h or not h.handedBack or not h.surgeWaiting then return end
+  end
+  if SkynetFC.promptPaused and SkynetFC.promptPaused() then      -- PASS #79: a reaction prompt is open: wait for it
+    Ext.Timer.WaitFor(SkynetSurge.POLL_MS, function()
+      SkynetSurge.waitThenTakeBack(key, spell, since + SkynetSurge.POLL_MS, lastPos, base)
+    end)
+    return
+  end
+  local w = (not base) and h or nil
+  local stop = SkynetSurge.blocked(key, w)
+  if stop then
+    h.surgeWaiting = nil
+    log("  SURGE: no take-back for " .. key:sub(1, 40) .. " — " .. stop)
+    return
+  end
+  local t = SkynetFC.nowMs()
+  local a = Skynet_GetRealActionPoints(key)
+  if (a or 0) >= 1 then
+    h.surgeShown = true
+  elseif h.surgeShown then
+    h.surgeWaiting = nil
+    log("  SURGE: " .. key:sub(1, 40) .. " — the base game AI used the extra action itself")
+    return
+  end
+  local p = SkynetMove.pos(key)
+  local walking = p ~= nil and lastPos ~= nil and SkynetMove.flat(p, lastPos) > 0.25
+  if h.surgeShown and (h.nInflight or 0) == 0 and not walking then
+    SkynetSurge.takeBack(key, "the base game AI cast " .. tostring(spell) ..
+      (base and " on a turn it plays itself" or " after Skynet's hand-back"))
+    return
+  end
+  if (not h.surgeShown and t - since >= SkynetSurge.SHOW_MS) or t - since >= SkynetSurge.MAX_WAIT_MS then
+    h.surgeWaiting = nil
+    log("  SURGE: no take-back for " .. key:sub(1, 40) .. " — " ..
+        (h.surgeShown and "the base game AI was still casting or walking" or "no extra action showed on it") ..
+        " " .. math.floor((t - since) / 1000) .. " s after " .. tostring(spell))
+    return
+  end
+  Ext.Timer.WaitFor(SkynetSurge.POLL_MS, function() SkynetSurge.waitThenTakeBack(key, spell, since, p or lastPos, base) end)
+end
+
+-- CastSpell feed: a surge resolved for `caster`.
+function SkynetSurge.onCast(caster, spell)
+  if not SkynetSurge.isSurge(spell) then return end
+  local r = SkynetSurge.rec(caster, true)
+  if not r then return end
+  local sp = tostring(spell)
+  r.surged = r.surged or sp
+  if r.own[sp] then return end
+  local w, key = SkynetSurge.watchOf(caster)
+  -- once per rest for Skynet too: the base game AI used this surge
+  local npc = IsActualEnemy(key) or IsActualAlly(key)
+  if npc and not Skynet_HasUsedLimitedSpell(key, sp) then
+    Skynet_MarkLimitedSpellUsed(key, sp)
+  end
+  if r.takenBack then return end
+  if not w then
+    -- PASS #106: a turn the base game AI plays from the start (Skynet handed it over at once, or never had it)
+    if not npc or (r.obs and r.obs.surgeWaiting) then return end
+    local stop = SkynetSurge.blocked(key, nil)
+    if stop then
+      log("  SURGE: the base game AI cast " .. sp .. " on " .. key:sub(1, 40) .. "'s turn — no take-over: " .. stop)
+      return
+    end
+    r.obs = { surgeWaiting = true, nInflight = 0, inflight = {} }
+    local since, p = SkynetFC.nowMs(), SkynetMove.pos(key)
+    log("  SURGE: the base game AI cast " .. sp .. " on a turn it plays itself (" .. key:sub(1, 40) ..
+        ") — Skynet takes the turn over once the extra action shows")
+    Ext.Timer.WaitFor(SkynetSurge.POLL_MS, function() SkynetSurge.waitThenTakeBack(key, sp, since, p, true) end)
+    return
+  end
+  if w.keep then
+    log("  SURGE: the base game AI cast " .. sp .. " on a turn Skynet keeps whole (" .. key:sub(1, 40) .. ") — no take-back")
+    return
+  end
+  if not w.handedBack then
+    w.surgePending = sp
+    log("  SURGE: the base game AI cast " .. sp .. " while Skynet holds " .. key:sub(1, 40) ..
+        "'s turn — Skynet keeps that extra action and plays it once its queued actions are done")
+    return
+  end
+  if w.surgeWaiting then return end
+  w.surgeWaiting = true
+  local since, p = SkynetFC.nowMs(), SkynetMove.pos(key)
+  log("  SURGE: the base game AI cast " .. sp .. " after Skynet's hand-back (" .. key:sub(1, 40) ..
+      ") — Skynet takes the turn back once the extra action shows")
+  Ext.Timer.WaitFor(SkynetSurge.POLL_MS, function() SkynetSurge.waitThenTakeBack(key, sp, since, p) end)
+end
+
+-- PASS #76: SURPRISED was applied to a character whose turn Skynet is running. Skynet plans and queues the whole
+-- turn ~200 ms after TurnStarted; Sensible Ambushing applies SURPRISED (Osi.ApplyStatus at CombatStarted) a moment
+-- later, so the forced casts were already in the engine's queue and played anyway (Therius's Action Surge). Drop
+-- what is still queued and hold the turn: the watch ends it after SURPRISE_WAIT_MS unless the surprise is resisted.
+-- Only while Skynet has the turn (a watch exists and has not handed back): a turn the base AI plays is the engine's.
+-- Returns true when it acted.
+function SkynetFC.surprised(character)
+  local key = resolveUuid(character)
+  local w = SkynetFC.watch[key]
+  if not w or w.handedBack or w.surprisedAt then return false end
+  w.surprisedAt = SkynetFC.nowMs()
+  local purged = SkynetMove and SkynetMove.purge and SkynetMove.purge(key)
+  log("  SURPRISED MID-TURN: " .. key:sub(1,40) .. " became surprised after Skynet queued its turn — queued actions " ..
+      (purged and "dropped" or "NOT dropped (PurgeOsirisQueue failed)") .. "; the turn ends in " ..
+      math.floor(SkynetFC.SURPRISE_WAIT_MS / 1000) .. " s unless the surprise is resisted")
+  return true
+end
+
+-- PASS #86: NoFastTravel (the user's own mod, NFT_LeaveCombat.lua) is what applies SURPRISED in the user's game, not
+-- Sensible Ambushing: a party member acting from stealth starts the fight -> SURPRISED (1 turn) on every enemy in it,
+-- and every SURPRISED character then rolls a chain of DC 20 rolls through Osi.RequestPassiveRoll, one after another
+-- (event names "NFT_Surprise_Chain_<step>_<mod uuid>"): Perception (pass -> SURPRISED removed, fail -> next), Wisdom
+-- save (fail -> stays surprised, pass -> next), Acrobatics (pass -> removed, fail -> stays). NoFastTravel gives up
+-- after 15 s. A fixed 2 s hold could end a turn while that chain is still rolling, so Skynet follows the same
+-- RollResult events: while the chain is going, the frozen turn waits for it (at most CHAIN_MAX_MS from the moment
+-- SURPRISED landed); once it is over and the character is still surprised, the turn ends at once. A removal ends the
+-- hold through the PASS #76 StatusRemoved listener (Skynet plans the turn). Without NoFastTravel nothing changes.
+SkynetSurprise = {
+  PREFIX = "NFT_Surprise_Chain_",
+  NFT_MOD = "285daed4-8e8d-30b1-71d2-01b5a6f7871e",  -- NoFastTravel (meta.lsx)
+  CHAIN_MAX_MS = 15000,   -- NoFastTravel's own chain time-out
+  state = {},             -- key -> { at = ms SURPRISED landed, rolling = bool, done = bool, step = last step }
+}
+
+function SkynetSurprise.applied(character)
+  local key = resolveUuid(character)
+  if key == "" then return end
+  -- NoFastTravel requests the first roll the moment SURPRISED lands: the chain is under way from now
+  local okM, nft = pcall(function() return Ext.Mod.IsModLoaded(SkynetSurprise.NFT_MOD) end)
+  SkynetSurprise.state[key] = { at = SkynetFC.nowMs(), rolling = (okM and nft) and true or false, done = false }
+end
+
+function SkynetSurprise.removed(character)
+  SkynetSurprise.state[resolveUuid(character)] = nil
+end
+
+-- RollResult(eventName, roller, subject, resultType, isActiveRoll, criticality); resultType 1 = passed.
+function SkynetSurprise.rollResult(eventName, roller, resultType)
+  if type(eventName) ~= "string" or eventName:sub(1, #SkynetSurprise.PREFIX) ~= SkynetSurprise.PREFIX then return end
+  local key = resolveUuid(roller)
+  local st = SkynetSurprise.state[key]
+  if not st then return end
+  local step = eventName:sub(#SkynetSurprise.PREFIX + 1):match("^(%a+)_")
+  local passed = tostring(resultType) == "1"
+  st.step = step
+  -- what NoFastTravel does next: perception fail / wisdom pass -> another roll; anything else ends the chain
+  local more = (step == "perception" and not passed) or (step == "wisdom" and passed)
+  st.rolling, st.done = more, not more
+  log("  SURPRISE ROLL (NoFastTravel): " .. key:sub(1,40) .. " " .. tostring(step) .. " " ..
+      (passed and "passed" or "failed") .. (more and " — another roll follows" or " — resist rolls over"))
+end
+
+-- When a SURPRISED hold should end, or nil to keep the usual wait (no NoFastTravel chain known for this character).
+-- A chain still going keeps the turn frozen until CHAIN_MAX_MS after SURPRISED landed; a finished one ends it now.
+function SkynetSurprise.deadline(enemyId, w)
+  local st = SkynetSurprise.state[resolveUuid(enemyId)]
+  if not st then return nil end
+  if st.done then
+    return SkynetFC.nowMs(), "surprised — NoFastTravel's resist rolls are over and it is still surprised"
+  end
+  if st.rolling then
+    return st.at + SkynetSurprise.CHAIN_MAX_MS, "surprised — NoFastTravel's resist rolls did not finish in time"
+  end
+  return nil
+end
+
+-- PASS #77: the same problem as PASS #76 for every status that hands a turn to the base game AI when it is on at
+-- turn start (Skynet_ClassifyBaseGameStatus). Skynet's queued actions are forced, so one that lands after Skynet
+-- queued the turn - a Stunning Strike on an opportunity attack, a walk through a Web, a Menacing Attack's fear,
+-- being downed by a reaction - did not stop the attacks and walks still waiting in the queue. Decided by the user
+-- (2026-12-03):
+--   * cannot act at all (Skynet_CantActStatus: stunned, paralysed, asleep, unconscious, petrified, downed,
+--     banished, ...) -> drop the queue and end the turn;
+--   * can still act (webbed, entangled, restrained, grappled, frightened, slowed, charmed, taunted, ...) -> drop
+--     the queue and hand what is left of the turn to the base game AI, which respects the restriction - the same
+--     rule as at turn start. A turn Skynet keeps whole or keeps the leftovers of (PASS #62 / #68: the base AI
+--     misused them or crashed on them) is ended instead.
+-- Only while Skynet holds the turn (a watch exists, not handed back, not already held for SURPRISED, which is
+-- PASS #76's), and not for a status the character put on itself.
+SkynetFC.CANT_ACT = {
+  BANISHED = true, COCOONED = true, DOWNED = true, FEIGNING_DEATH = true, FROZEN = true, GOSSAMER_TOMB = true,
+  HOLD_MONSTER = true, HOLD_PERSON = true, HYPNOTIC_GAZE = true, HYPNOTISED = true, INCAPACITATED = true,
+  INFERNAL_STUN = true, MAMMONS_HOLD = true, PARALYZED = true, PARALYZED_KARABASANS_GIFT = true, PETRIFIED = true,
+  SOUL_CAGED = true, STUNNED = true, UNCONSCIOUS = true, SLEEPING = true, SLEEP = true, TURNED_TO_GOLD = true,
+  HOOTS_HOOCH_STONED = true,
+}
+SkynetFC.CANT_ACT_GROUPS = { "SG_Incapacitated", "SG_Paralyzed", "SG_Stunned", "SG_Unconscious", "SG_Petrified", "SG_Sleeping" }
+SkynetFC.cantAct = {}   -- resolved uuid -> { status, at } after a can't-act status ended the turn (diagnostics)
+
+function Skynet_CantActStatus(status)
+  local s = tostring(status or "")
+  if s == "" then return false end
+  if SkynetFC.CANT_ACT[s] then return true end
+  for _, g in ipairs(SkynetFC.CANT_ACT_GROUPS) do
+    local ok, r = pcall(Osi.IsStatusFromGroup, s, g)
+    if ok and r == 1 then return true end
+  end
+  return false
+end
+
+function SkynetFC.restricted(character, status, reason, causee)
+  local key = resolveUuid(character)
+  local st = tostring(status or "")
+  if key == "" or st == "" or st == "SURPRISED" then return false end
+  local w = SkynetFC.watch[key]
+  if not w or w.handedBack or w.surprisedAt or w.restrictedBy then return false end
+  if causee ~= nil and causee ~= "" and resolveUuid(causee) == key then return false end   -- self-applied
+  w.restrictedBy = st
+  local purged = SkynetMove and SkynetMove.purge and SkynetMove.purge(key)
+  local dropped = purged and "queued actions dropped" or "queued actions NOT dropped (PurgeOsirisQueue failed)"
+  if Skynet_CantActStatus(st) then
+    SkynetFC.cantAct[key] = { status = st, at = SkynetFC.nowMs() }
+    log("  RESTRICTED MID-TURN: " .. key:sub(1,40) .. " got " .. st .. " after Skynet queued its turn and can't act — " .. dropped .. "; the turn ends")
+    SkynetFC.endTurnNow(key, st .. " landed mid-turn: can't act")
+  elseif w.keep then
+    log("  RESTRICTED MID-TURN: " .. key:sub(1,40) .. " got " .. st .. " (" .. tostring(reason) .. ") after Skynet queued its turn — " .. dropped ..
+        "; Skynet keeps this turn (it " .. tostring(w.keep) .. "), so the turn ends")
+    SkynetFC.endTurnNow(key, st .. " landed mid-turn")
+  else
+    log("  RESTRICTED MID-TURN: " .. key:sub(1,40) .. " got " .. st .. " (" .. tostring(reason) .. ") after Skynet queued its turn — " .. dropped ..
+        "; the base game AI plays the rest of the turn")
+    -- PASS #89: nothing Skynet queued has started -> the actions it spent for them are the base game AI's again
+    if not w.sawCast and Skynet_RefundRealActionPoints then Skynet_RefundRealActionPoints(key) end
+    SkynetFC.handBack(key, w, st .. " landed mid-turn")
+  end
+  return true
+end
+
+-- Diagnostics: a cast that still starts after a can't-act status ended the turn means the queue was not cleared.
+function SkynetFC.castAfterRestriction(caster, spell)
+  local key = resolveUuid(caster)
+  local rec = SkynetFC.cantAct[key]
+  if not rec then return false end
+  log("  CAST AFTER RESTRICTION: " .. key:sub(1,40) .. " started " .. tostring(spell) .. " " ..
+      string.format("%.1f", (SkynetFC.nowMs() - rec.at) / 1000) .. " s after " .. rec.status .. " — the queue was not cleared (send this log)")
+  return true
+end
+
+-- PASS #79: a reaction prompt (Shield, Counterspell, Hellish Rebuke, Riposte...) waiting for the player freezes the
+-- turn clocks. The game stops while the prompt is open, but SkynetFC's clocks are real time: a player who thought for
+-- 20 s got the enemy's turn handed to the base game AI (IDLE_MS), 12 s later ended (GRACE_MS), or 90 s in total
+-- (MAX_MS); SkynetMove's walk watcher ran out the same way. While a prompt is pending nothing times out, and when it
+-- is answered every running watch gets the paused time added to its clocks, so the turn carries on as if no time had
+-- passed. Signals (from story_header.div, as other bg3se mods use them):
+--   * ReactionInterruptActionNeeded(character) - a prompt opened for a party member -> pause;
+--   * ReactionInterruptUsed(character, interrupt, isAutoTriggered) - a reaction was used -> resume;
+--   * the ServerInterruptDecision system update with a decision in it - used OR declined -> resume;
+--   * fallbacks: a cast resolving (the game has moved on), or PROMPT_CAP_MS with no answer signal -> resume.
+-- Each prompt logs "REACTION PROMPT" lines with how long the player took (kept in SkynetFC.promptLast for later use).
+SkynetFC.PROMPT_CAP_MS = 180000   -- no answer signal this long after the prompt opened: stop waiting (log it)
+SkynetFC.prompt = nil             -- { since = ms, who = uuid } while a prompt is pending
+SkynetFC.promptLast = nil         -- { who, ms, how } of the last answered prompt
+
+function SkynetFC.promptStarted(character)
+  local key = resolveUuid(character)
+  if key == "" then return false end
+  local okP, inParty = pcall(Osi.IsPartyMember, key, 1)
+  if not (okP and inParty == 1) then
+    log("  REACTION PROMPT: ignored for " .. key:sub(1,40) .. " (not a party member)")
+    return false
+  end
+  if SkynetFC.prompt then return false end   -- already paused (several prompts at once): one pause covers them
+  SkynetFC.prompt = { since = SkynetFC.nowMs(), who = key }
+  local n = 0
+  for _ in pairs(SkynetFC.watch) do n = n + 1 end
+  log("  REACTION PROMPT: waiting for " .. key:sub(1,40) .. " to decide — Skynet's turn clocks are paused (" .. n .. " turn watch(es) running)")
+  if SkynetReact and SkynetReact.onPromptStart then pcall(SkynetReact.onPromptStart, character) end   -- PASS #83
+  return true
+end
+
+-- Ends the pause: every running watch (SkynetFC and SkynetMove) is shifted by the paused time.
+function SkynetFC.promptEnded(how)
+  local p = SkynetFC.prompt
+  if not p then return false end
+  SkynetFC.prompt = nil
+  local dt = math.max(0, SkynetFC.nowMs() - p.since)
+  for _, w in pairs(SkynetFC.watch) do
+    w.startedAt = (w.startedAt or 0) + dt
+    w.lastActivity = (w.lastActivity or 0) + dt
+    w.lastResolved = (w.lastResolved or 0) + dt
+    if w.handedBack then w.handedBack = w.handedBack + dt end
+    if w.surprisedAt then w.surprisedAt = w.surprisedAt + dt end
+  end
+  if SkynetMove and SkynetMove.watch then
+    for _, mw in pairs(SkynetMove.watch) do
+      if mw.startedAt then mw.startedAt = mw.startedAt + dt end
+      if mw.lastAt then mw.lastAt = mw.lastAt + dt end
+      if mw.allowUntil and mw.allowUntil > 0 then mw.allowUntil = mw.allowUntil + dt end
+      if mw.endsAt then mw.endsAt = mw.endsAt + dt end
+    end
+  end
+  SkynetFC.promptLast = { who = p.who, ms = dt, how = tostring(how) }
+  log(string.format("  REACTION PROMPT: %s decided after %.1f s (%s) — Skynet's turn clocks resume", p.who:sub(1,40), dt / 1000, tostring(how)))
+  if SkynetReact and SkynetReact.onPromptEnd then pcall(SkynetReact.onPromptEnd, p.who, dt, how) end   -- PASS #83
+  return true
+end
+
+-- Called by watchTurn / SkynetMove.sample: true while the clocks are frozen (applies the safety cap).
+function SkynetFC.promptPaused()
+  local p = SkynetFC.prompt
+  if not p then return false end
+  if SkynetFC.nowMs() - p.since >= SkynetFC.PROMPT_CAP_MS then
+    SkynetFC.promptEnded("no answer signal after " .. math.floor(SkynetFC.PROMPT_CAP_MS / 1000) .. " s — stopped waiting (send this log)")
+    return false
+  end
+  return true
+end
+
+-- For code above SkynetFC's definition (SkynetMove.sample): a global, since SkynetFC is a local defined below it.
+function Skynet_PromptPaused()
+  return SkynetFC.promptPaused()
+end
+
+-- ServerInterruptDecision system update: a decision in the list means the prompt was answered (used or declined).
+function SkynetFC.promptDecisionTick()
+  if not SkynetFC.prompt then return end
+  local okD, decisions = pcall(function() return Ext.System.ServerInterruptDecision.Decisions end)
+  if not okD or decisions == nil then return end
+  -- bg3se hands engine lists over as userdata: pairs() works on them, next() does not
+  local okN, any = pcall(function() for _ in pairs(decisions) do return true end return false end)
+  if okN and any then SkynetFC.promptEnded("answered") end
+end
+
+-- PASS #83: Skynet learns how each party member takes reactions (user feature request, HANDOFF item 5). The pass #79
+-- prompt signals now also feed a persistent record, per party member and per reaction kind ("oa" = opportunity
+-- attack, "shield", "counterspell", "other"): how often a reaction was offered (prompt or auto-trigger), how often it
+-- was taken or declined, and how long the player thought before answering (running averages, saved with the
+-- adaptive profile in player_profile.json under PlayerProfile.reactions[<guid>]). Log: "REACTION LEARNED".
+-- Used / declined: ReactionInterruptUsed within USED_WINDOW_MS of the prompt closing = used (its interrupt name gives
+-- the kind); otherwise declined, with the kind guessed from what the enemy whose turn it is was doing: a fresh
+-- attack-roll cast at this character -> "shield", a fresh levelled spell -> "counterspell", walking / no cast -> "oa".
+-- User decisions (2026-12-03): all three uses, only for SMART enemies (the adaptive-targeting Intelligence tier,
+-- hasIntellect), built in one go; a habit counts only after MIN_SAMPLES offers of that kind:
+--   * opportunity-attack habits: a foe who takes <= DECLINE_MAX_RATE of opportunity attacks may be walked away from
+--     (third exception to the pass #81 rule, verdict "declines"), and every OA risk estimate is scaled by the foe's
+--     take rate (floor 0.15). A foe who already used their reaction since their own turn started cannot take an
+--     opportunity attack at all: that is a plain fact, so it applies to every enemy (risk 0);
+--   * bait Shield / Counterspell: vs a foe who reliably (>= RELIABLE_RATE) Counterspells, is within 18 m and still
+--     has the reaction, a smart caster saves its level 3+ spells (-12) and opens with level 1-2 spells (+8) to draw
+--     the Counterspell. Vs a reliable Shield user with the reaction ready: cheap attack rolls (cantrips, weapon
+--     attacks) +6 as the bait, levelled attack-roll spells -8, saving-throw spells +6 (Shield doesn't stop them);
+--     once Shield is up on a target, attack rolls at it -15 (hit someone else, or use a saving-throw spell);
+--   * careful vs a deep thinker: a player whose average decision takes >= DEEP_THINK_S s (over MIN_SAMPLES timed
+--     prompts) gets DEEP_FACTOR x the opportunity-attack risk and DEEP_FACTOR x the bait adjustments above.
+SkynetReact = {
+  MIN_SAMPLES = 5, DECLINE_MAX_RATE = 0.2, RELIABLE_RATE = 0.5, DEEP_THINK_S = 8, DEEP_FACTOR = 1.5,
+  COUNTERSPELL_RANGE = 18, USED_WINDOW_MS = 1500, CAST_FRESH_MS = 4000,
+  spent = {},       -- [guid] = true: used a reaction since their own turn started
+  lastCast = {},    -- [caster guid] = { spell, target guid, at }
+  open = nil,       -- context of the prompt that is open now
+  pending = nil,    -- a closed prompt waiting USED_WINDOW_MS for a ReactionInterruptUsed
+  info = {},        -- spell id -> { level, attackRoll, save }
+  logged = {},      -- one log line per (what, who) per turn
+  turnSeq = 0,
+}
+
+function SkynetReact.key(x)
+  local s = safeStr(x)
+  return s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$") or s
+end
+
+function SkynetReact.short(x)
+  local s = safeStr(x)
+  return (s:gsub("_?%x+%-%x+%-%x+%-%x+%-%x+$", "")):gsub("^S_Player_", ""):sub(1, 24)
+end
+
+function SkynetReact.now() return SkynetFC.nowMs() end
+
+function SkynetReact.kindOf(interrupt)
+  local s = string.lower(safeStr(interrupt))
+  if s == "" then return nil end
+  if s:find("opportunity", 1, true) then return "oa" end
+  if s:find("counterspell", 1, true) then return "counterspell" end
+  if s:find("shield", 1, true) then return "shield" end
+  return "other"
+end
+
+function SkynetReact.spellInfo(spellId)
+  local id = safeStr(spellId)
+  local c = SkynetReact.info[id]
+  if c then return c end
+  c = { level = 0, attackRoll = false, save = false }
+  if BASIC_WEAPON_ATTACK_SPELLS[string.lower(id)] then
+    c.attackRoll = true
+  else
+    local okS, st = pcall(function() return Ext.Stats.Get(id) end)
+    if okS and st then
+      local okL, lv = pcall(function() return st.Level end)
+      if okL then c.level = tonumber(lv) or 0 end
+      local okR, roll = pcall(function()
+        local r = st.SpellRoll
+        if type(r) == "table" or type(r) == "userdata" then r = r.Default or r.Cast or "" end
+        return string.lower(tostring(r or ""))
+      end)
+      if okR and roll then
+        c.attackRoll = roll:find("attack(", 1, true) ~= nil
+        c.save = roll:find("savingthrow", 1, true) ~= nil
+      end
+    end
+  end
+  SkynetReact.info[id] = c
+  return c
+end
+
+-- The persistent record for a party member (created on first use).
+function SkynetReact.record(who)
+  if not PlayerProfile.reactions then PlayerProfile.reactions = {} end
+  local k = SkynetReact.key(who)
+  local r = PlayerProfile.reactions[k]
+  if not r then
+    r = { name = SkynetReact.short(who), kinds = {}, think = { n = 0, avg_s = 0 } }
+    PlayerProfile.reactions[k] = r
+  end
+  return r
+end
+
+function SkynetReact.isParty(who)
+  local ok, v = pcall(Osi.IsPartyMember, safeStr(who), 1)
+  return ok and v == 1
+end
+
+-- UsingSpell / UsingSpellOnTarget feed: what each caster has just started.
+function SkynetReact.noteCast(caster, spell, target)
+  local k = SkynetReact.key(caster)
+  if k == "" then return end
+  local lc = SkynetReact.lastCast[k]
+  local t = SkynetReact.key(target)
+  if lc and lc.spell == safeStr(spell) and SkynetReact.now() - lc.at < 500 then
+    if t ~= "" then lc.target = t end
+    return
+  end
+  SkynetReact.lastCast[k] = { spell = safeStr(spell), target = t, at = SkynetReact.now() }
+end
+
+-- Prompt opened (called from SkynetFC.promptStarted once the pause is on): remember the context.
+function SkynetReact.onPromptStart(who)
+  local key = SkynetReact.key(who)
+  local enemy = ""
+  pcall(function() enemy = safeStr(Osi.CombatGetActiveEntity(Osi.CombatGetGuidFor(who))) end)
+  local ek = SkynetReact.key(enemy)
+  local guess, spell = "oa", nil
+  local lc = SkynetReact.lastCast[ek]
+  local mw = SkynetMove and SkynetMove.watch and SkynetMove.watch[resolveUuid(enemy)]
+  local walkingSince = mw and mw.startedAt or nil
+  if lc and SkynetReact.now() - lc.at < SkynetReact.CAST_FRESH_MS and not (walkingSince and walkingSince > lc.at) then
+    spell = lc.spell
+    local info = SkynetReact.spellInfo(spell)
+    if info.attackRoll and (lc.target == "" or lc.target == key) then guess = "shield"
+    elseif info.level >= 1 then guess = "counterspell"
+    else guess = "other" end
+  end
+  SkynetReact.open = { who = key, name = safeStr(who), enemy = enemy, spell = spell, guess = guess }
+end
+
+-- Prompt closed (called from SkynetFC.promptEnded): wait a moment for a ReactionInterruptUsed, else it was declined.
+function SkynetReact.onPromptEnd(who, ms, how)
+  local key = SkynetReact.key(who)
+  local o = SkynetReact.open
+  SkynetReact.open = nil
+  if not o or o.who ~= key then o = { who = key, name = safeStr(who), enemy = "", guess = "other" } end
+  local h = tostring(how or "")
+  if h == "answered" or h:find("^used ") then o.ms = ms end   -- a real answer: the decision time counts
+  o.closedAt = SkynetReact.now()
+  SkynetReact.pending = o
+  local okT = pcall(function()
+    Ext.Timer.WaitFor(SkynetReact.USED_WINDOW_MS, function()
+      if SkynetReact.pending == o then SkynetReact.pending = nil; pcall(SkynetReact.finish, o, false) end
+    end)
+  end)
+  if not okT then SkynetReact.pending = nil; SkynetReact.finish(o, false) end
+end
+
+-- ReactionInterruptUsed for anyone (called after SkynetFC.promptEnded in the listener).
+function SkynetReact.onUsed(who, interrupt, isAuto)
+  if not SkynetReact.isParty(who) then return end
+  local key = SkynetReact.key(who)
+  SkynetReact.spent[key] = true
+  local auto = tostring(isAuto) == "1" or isAuto == true
+  local o = SkynetReact.pending
+  if o and o.who == key then
+    SkynetReact.pending = nil
+    return SkynetReact.finish(o, true, interrupt, auto)
+  end
+  if SkynetFC.prompt then return end   -- another character's prompt is open; this one is counted when it closes
+  -- no prompt: an auto-triggered reaction (the player's reaction setting is "always")
+  SkynetReact.finish({ who = key, name = safeStr(who), enemy = "", guess = "other" }, true, interrupt, true)
+end
+
+function SkynetReact.finish(o, used, interrupt, auto)
+  local kind = (used and SkynetReact.kindOf(interrupt)) or o.guess or "other"
+  local r = SkynetReact.record(o.name ~= "" and o.name or o.who)
+  local k = r.kinds[kind]
+  if not k then k = { offered = 0, used = 0, declined = 0, auto = 0 }; r.kinds[kind] = k end
+  k.offered = k.offered + 1
+  if used then k.used = k.used + 1 else k.declined = k.declined + 1 end
+  if auto then k.auto = k.auto + 1 end
+  if o.ms then
+    r.think.n = r.think.n + 1
+    r.think.avg_s = r.think.avg_s + (o.ms / 1000 - r.think.avg_s) / r.think.n
+  end
+  log(string.format("  REACTION LEARNED: %s %s (%s%s)%s — %s taken %d/%d, average decision %.1f s over %d",
+    r.name, used and ("used " .. safeStr(interrupt)) or "declined", kind, used and "" or ", guessed",
+    (o.enemy and o.enemy ~= "") and (" vs " .. SkynetReact.short(o.enemy) .. (o.spell and (" " .. o.spell) or "")) or "",
+    kind, k.used, k.offered, r.think.avg_s, r.think.n) .. (o.ms and string.format(" (this one %.1f s)", o.ms / 1000) or ""))
+  return true
+end
+
+-- A character's reactions come back at the start of their own turn.
+function SkynetReact.turnStarted(who)
+  SkynetReact.turnSeq = SkynetReact.turnSeq + 1
+  SkynetReact.logged = {}
+  SkynetReact.spent[SkynetReact.key(who)] = nil
+end
+
+function SkynetReact.combatEnded()
+  SkynetReact.spent, SkynetReact.lastCast, SkynetReact.open, SkynetReact.pending = {}, {}, nil, nil
+end
+
+-- ---- reading the habits ----
+function SkynetReact.rate(foe, kind)
+  local r = PlayerProfile.reactions and PlayerProfile.reactions[SkynetReact.key(foe)]
+  local k = r and r.kinds and r.kinds[kind]
+  if not k or (k.offered or 0) == 0 then return nil, 0 end
+  return (k.used or 0) / k.offered, k.offered
+end
+
+function SkynetReact.deep(foe)
+  local r = PlayerProfile.reactions and PlayerProfile.reactions[SkynetReact.key(foe)]
+  if not r or not r.think or (r.think.n or 0) < SkynetReact.MIN_SAMPLES then return false end
+  return (r.think.avg_s or 0) >= SkynetReact.DEEP_THINK_S, r.think.avg_s
+end
+
+function SkynetReact.ready(foe) return not SkynetReact.spent[SkynetReact.key(foe)] end
+
+function SkynetReact.smart(enemy)
+  local ok, p = pcall(Skynet_GetAdaptiveTargetingProfile, enemy)
+  return ok and p and p.hasIntellect == true
+end
+
+function SkynetReact.logOnce(what, line)
+  if SkynetReact.logged[what] then return end
+  SkynetReact.logged[what] = true
+  log(line)
+end
+
+-- Multiplier on GetOpportunityAttackThreat(enemy, foe).
+function SkynetReact.oaFactor(enemy, foe)
+  if not SkynetReact.ready(foe) then return 0 end
+  if not SkynetReact.isParty(foe) or not SkynetReact.smart(enemy) then return 1 end
+  local f = 1
+  local rate, n = SkynetReact.rate(foe, "oa")
+  if rate and n >= SkynetReact.MIN_SAMPLES then f = math.max(0.15, rate) end
+  if SkynetReact.deep(foe) then f = f * SkynetReact.DEEP_FACTOR end
+  if f ~= 1 then
+    SkynetReact.logOnce("oa" .. SkynetReact.key(enemy) .. SkynetReact.key(foe), string.format(
+      "  REACTION HABIT: %s's opportunity-attack risk from %s x%.2f (takes %s, %s)", SkynetReact.short(enemy), SkynetReact.short(foe), f,
+      rate and string.format("%d%% of %d", math.floor(rate * 100 + 0.5), n) or "unknown", SkynetReact.deep(foe) and "deep thinker" or "decides quickly"))
+  end
+  return f
+end
+
+-- For the pass #81 verdict: true (+ detail) when this smart enemy knows the foe lets opportunity attacks go.
+function SkynetReact.declinesOA(enemy, foe)
+  if not SkynetReact.smart(enemy) then return false end
+  local rate, n = SkynetReact.rate(foe, "oa")
+  if not rate or n < SkynetReact.MIN_SAMPLES or rate > SkynetReact.DECLINE_MAX_RATE then return false end
+  return true, string.format("%s takes only %d of %d opportunity attacks", SkynetReact.short(foe), math.floor(rate * n + 0.5), n)
+end
+
+-- ScoreSpellForEnemy: Counterspell bait.
+function SkynetReact.spellAdjust(enemy, spellId, playerParty)
+  if not enemy or not SkynetReact.smart(enemy) then return 0 end
+  local info = SkynetReact.spellInfo(spellId)
+  if info.level < 1 then return 0 end
+  local who, mult = nil, 1
+  for _, p in pairs(playerParty or {}) do
+    local pid = safeStr(type(p) == "table" and p.uuid or p)
+    local rate, n = SkynetReact.rate(pid, "counterspell")
+    if rate and n >= SkynetReact.MIN_SAMPLES and rate >= SkynetReact.RELIABLE_RATE and SkynetReact.ready(pid) then
+      local okD, d = pcall(Osi.GetDistanceTo, safeStr(enemy), pid)
+      if okD and type(d) == "number" and d <= SkynetReact.COUNTERSPELL_RANGE then
+        who = pid
+        if SkynetReact.deep(pid) then mult = SkynetReact.DEEP_FACTOR end
+        break
+      end
+    end
+  end
+  if not who then return 0 end
+  local adj = ((info.level >= 3) and -12 or 8) * mult
+  SkynetReact.logOnce("cs" .. SkynetReact.key(enemy) .. safeStr(spellId), string.format(
+    "  REACTION BAIT: %s is likely to be Counterspelled by %s — %s %+.0f", SkynetReact.short(enemy), SkynetReact.short(who),
+    safeStr(spellId), adj) .. (info.level >= 3 and " (saving the big spell)" or " (bait)"))
+  return adj
+end
+
+function SkynetReact.shieldUp(target)
+  for _, st in ipairs({ "SHIELD_WIZARD", "SHIELD" }) do
+    local ok, has = pcall(Osi.HasActiveStatus, safeStr(target), st)
+    if ok and has == 1 then return true end
+  end
+  return false
+end
+
+-- PickBestTarget: Shield bait / don't attack into Shield.
+function SkynetReact.targetAdjust(caster, spellId, target)
+  if not SkynetReact.smart(caster) or not SkynetReact.isParty(target) then return 0 end
+  local info = SkynetReact.spellInfo(spellId)
+  local adj, why = 0, nil
+  if info.attackRoll and SkynetReact.shieldUp(target) then
+    adj, why = -15, "Shield is up"
+  else
+    local rate, n = SkynetReact.rate(target, "shield")
+    if rate and n >= SkynetReact.MIN_SAMPLES and rate >= SkynetReact.RELIABLE_RATE and SkynetReact.ready(target) then
+      local mult = SkynetReact.deep(target) and SkynetReact.DEEP_FACTOR or 1
+      if info.attackRoll then
+        if info.level >= 1 then adj, why = -8 * mult, "reliable Shield user: no spell slot into a likely Shield"
+        else adj, why = 6 * mult, "reliable Shield user: a cheap attack to draw the Shield" end
+      elseif info.save then
+        adj, why = 6 * mult, "reliable Shield user: a saving throw ignores Shield"
+      end
+    end
+  end
+  if adj ~= 0 then
+    SkynetReact.logOnce("sh" .. SkynetReact.key(caster) .. SkynetReact.key(target) .. safeStr(spellId), string.format(
+      "  REACTION BAIT: %s -> %s with %s %+.0f (%s)", SkynetReact.short(caster), SkynetReact.short(target), safeStr(spellId), adj, why))
+  end
+  return adj
+end
+
+-- ==================== PASS #68: ORIGIN COMPANIONS OUTSIDE THE PARTY - SKYNET KEEPS THE WHOLE TURN ====================
+-- Reported live (Emerald Grove raid, 2026-11-27, crashed twice): PASS #67 made Skynet take Wyll's turn - the Osiris
+-- log shows ApplyStatus/RemoveStatus "PAUSED" on S_Player_Wyll at his TurnStarted in both sessions - but Skynet_AITurn
+-- found no targets (GetEnemyTargets came back empty for the raid's allies; the Tiefling leader got "NO TARGETS FOUND"
+-- the turn before) and onTurnStarted handed the turn straight back to the base game AI. The base AI was still working
+-- out his turn (no cast, no move) when the game died 3-4 s later. Even a turn Skynet planned fully was handed back for
+-- the leftovers (SkynetFC.handBack). For these characters the base AI must never get the turn:
+--   * finishWhenDone keeps the leftovers (w.keep) whether or not Skynet attacked, and Skynet ends the turn itself;
+--   * a hand-off (no targets, nothing visible, no spell...) becomes: walk toward the nearest hostile in the fight,
+--     then Skynet ends the turn once that walk has finished (straight away if there is nothing to walk to);
+--   * when GetEnemyTargets finds nobody, the fight's members are scanned directly (Skynet_HostilesInFight).
+-- Who: every origin named S_Player_<Name> / S_Gustav..., plus Minthara and Halsin, while they are not in the party
+-- (Osi.IsPartyMember(x, 0) ~= 1, the same check the game's QRY_IsPlayerActor uses). Globals only: the main chunk is at
+-- Lua's limit of 200 local variables.
+function Skynet_KeepsWholeTurn(uuid)
+  local s = tostring(uuid or "")
+  if s == "" then return nil end
+  -- PASS #98: Commander Zhalk only fights party members within 3 m (SkynetLeash); the base game AI doesn't know that
+  local leash = SkynetLeash and SkynetLeash.of(s)
+  if leash then
+    return string.format("%s, who only fights party members within %.0f m (the base game AI would go after anyone)", leash.name, leash.m)
+  end
+  local lc = string.lower(s)
+  local origin = lc:find("s_player_", 1, true) or lc:find("s_gustav", 1, true)
+    or lc:find("25721313-0c15-4935-8176-9f134385451b", 1, true)   -- Minthara (S_GOB_DrowCommander)
+    or lc:find("7628bc0e-52b8-42a7-856a-13a6fd413323", 1, true)   -- Halsin (S_GLO_Halsin)
+  if not origin then return nil end
+  local ok, inParty = pcall(Osi.IsPartyMember, s, 0)
+  if ok and inParty == 1 then return nil end
+  return "an origin companion who is not in the party"
+end
+
+-- Every living character in the same fight as `me` that is on the other side, for a character whose whole turn Skynet
+-- keeps. PASS #69: the first version (fight members from a CombatParticipant scan, hostile = Osi.IsEnemy(x, me)) found
+-- nobody for Wyll in the raid, with the goblins in his fight, and his turn was ended without him doing anything. Now:
+--   * the fight's members come from the game's own DB_Is_InCombat (Skynet_GetKnownCombatants(me)); the entity scan
+--     is only a fallback;
+--   * "the other side" is any of: Osi.IsEnemy either way round, or - for an ally of the party - one of the party's
+--     enemies as Skynet itself classifies them (IsActualEnemy: the goblins Skynet plays as ENEMY), and for an enemy of
+--     the party, the party and its allies;
+--   * when nobody is found, one line says how many fight members were looked at and why each group was left out.
+function Skynet_HostilesInFight(me)
+  local out = {}
+  local meStr = tostring(me or "")
+  if meStr == "" then return out end
+  local function idKey(s) s = tostring(s or "") return s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$") or s end
+  local meKey = idKey(meStr)
+  local function q(fn, ...)
+    local ok, r = pcall(fn, ...)
+    if ok then return r end
+    return nil
+  end
+  local meAlly = q(IsActualAlly, meStr) == true
+  local members, source = {}, "DB_Is_InCombat"
+  for _, c in ipairs(q(Skynet_GetKnownCombatants, meStr) or {}) do members[#members + 1] = tostring(c) end
+  if #members == 0 then
+    source = "entity scan"
+    local myCombat = q(Osi.CombatGetGuidFor, meStr)
+    if type(myCombat) ~= "string" or myCombat == "" or myCombat == "00000000-0000-0000-0000-000000000000" then myCombat = nil end
+    local okE, ents = pcall(Ext.Entity.GetAllEntitiesWithComponent, "CombatParticipant")
+    if okE and ents then
+      for _, e in pairs(ents) do
+        local u = q(function() return e.Uuid.EntityUuid end)
+        if type(u) == "string" and u ~= "" then
+          local same
+          if myCombat then
+            same = q(Osi.CombatGetGuidFor, u) == myCombat
+          else
+            local d = q(Osi.GetDistanceTo, u, meStr)
+            same = q(Osi.IsInCombat, u) == 1 and type(d) == "number" and d <= 40
+          end
+          if same then members[#members + 1] = u end
+        end
+      end
+    end
+  end
+  local nSelf, nNotChar, nDead, nSameSide = 0, 0, 0, 0
+  for _, u in ipairs(members) do
+    if idKey(u) == meKey then
+      nSelf = nSelf + 1
+    elseif q(Osi.IsCharacter, u) ~= 1 then
+      nNotChar = nNotChar + 1
+    elseif q(Osi.IsDead, u) == 1 then
+      nDead = nDead + 1
+    else
+      local hostile = q(Osi.IsEnemy, u, meStr) == 1 or q(Osi.IsEnemy, meStr, u) == 1
+      if not hostile then
+        if meAlly then
+          hostile = q(IsActualEnemy, u) == true
+        else
+          hostile = q(IsPlayerCharacterSafe, u) == true or q(IsActualAlly, u) == true
+        end
+      end
+      if hostile then out[#out + 1] = u else nSameSide = nSameSide + 1 end
+    end
+  end
+  if #out == 0 then
+    log(string.format("  KEEP TURN: no hostile found for %s (%s side) — %d fight member(s) from %s: %d self, %d not characters, %d dead, %d on its side",
+      meStr:sub(1, 40), meAlly and "the party's" or "the enemy", #members, source, nSelf, nNotChar, nDead, nSameSide))
+  end
+  return out
+end
+
+-- ==================== PASS #109: ONLY HIDDEN PARTY MEMBERS LEFT - SEARCH, AND LURING SONG ====================
+-- Harpy fight, 2026-12-15: the party was down, only Astarion was left, hidden. The user: "he keeps getting luring
+-- song ... the harpy could not see him because he was hidden, and combat never ended ... an infinite cycle"; "just
+-- switch it to base game so that the base game can try to look for them". The logs show why a hand-over alone could not
+-- do it. Luring Song (Shout_LuringSong_Harpy) is an aura on the singer, not a spell on a target:
+--   * it has no duration (LURING_SONG_AURA, -1) and catches every humanoid foe within 30 m, hidden or not;
+--   * while it lasts the singer can't move (ActionResourceBlock(Movement)), so the base game AI can't go looking;
+--   * LURING_SONG drags its victim back into combat (BringIntoCombat), so it can outlive the fight and restart it.
+-- And the harpy sang at Cat_MinorIllusion: Minor Illusion's cat counted as a foe in plain view. So:
+--   * Skynet_OnlyHiddenLeft: every standing party member in the fight is hidden and nobody else who can fight is in
+--     view -> the base game AI gets the turn and searches. Minor Illusion and the boy the harpies charm don't count as
+--     someone to fight; downed party members lying in view don't either. NPC allies and real summons do, and so does
+--     an Invoke Duplicity duplicate (enemies fall for it: passes #3-#6).
+--   * SkynetSong: the song is for someone the singer knows about. Skynet doesn't start it when nobody in view can hear
+--     it; a singing enemy stops when only hidden characters are left to hear it, or when it has had nobody in sight
+--     for BLIND_TURNS of its turns in a row (a victim stuck behind a cliff), and when the fight is over.
+-- Never touches a song sung outside a fight (the scripted harpy scene) or by the player's side.
+SkynetSong = SkynetSong or { BLIND_TURNS = 3 }
+SkynetSong.singing = SkynetSong.singing or {}   -- singer -> its song status, for the end of the fight
+SkynetSong.blind = SkynetSong.blind or {}       -- singer -> turns in a row with nobody in sight
+SkynetSong.CHARMED_KID = "3b92c689-6024-4446-a6c9-584e9e8d77ca"   -- S_DEN_CharmedKid: part of the scene, never fights
+SkynetSong.HUMANOID_TAG = "HUMANOID_7fbed0d4-cabc-4a9d-804e-12ca6088a0a8"
+
+-- the singer's own aura: LURING_SONG_AURA, CAMBION_LURING_SONG_AURA, LURING_SONG_AURA_ER... (not its victims' statuses)
+function SkynetSong.isAura(status)
+  local s = string.upper(tostring(status or ""))
+  return s:find("LURING_SONG_AURA", 1, true) ~= nil and not s:find("VICTIM", 1, true) and not s:find("LISTENER", 1, true)
+end
+
+function SkynetSong.isSong(spellId)
+  return (string.lower(tostring(spellId or "")):gsub("_", "")):find("luringsong", 1, true) ~= nil
+end
+
+-- someone in the fight who is not there to fight: Minor Illusion's cat, the boy the harpies charm
+function Skynet_IsBystander(uuid)
+  local u = tostring(uuid or "")
+  if normalizeUuidKey(u) == SkynetSong.CHARMED_KID then return true end
+  if u:find("MinorIllusion", 1, true) then return true end
+  local ok, name = pcall(function() return tostring(Ext.Entity.Get(u).ServerCharacter.Template.Name or "") end)
+  return ok and name:find("MinorIllusion", 1, true) ~= nil
+end
+
+-- How many hidden party members are the only ones left standing against this enemy, or nil when someone who can fight
+-- is in view. alive = the enemy's targets this turn (already only those in its fight, downed ones left out).
+function Skynet_OnlyHiddenLeft(alive)
+  local hidden = 0
+  for _, p in ipairs(alive or {}) do
+    local u = tostring(p)
+    if not Skynet_IsBystander(u) then
+      if IsInvokeDuplicityDuplicate(u) or not Skynet_IsTargetUndetected(u) then return nil end
+      if IsPlayerCharacterSafe(u) then hidden = hidden + 1 end
+    end
+  end
+  return hidden > 0 and hidden or nil
+end
+
+-- Who can hear this singer: the standing humanoid foes of its fight, split into those in the open and the hidden ones.
+-- Third value: how many foes the fight has at all (0 = the members could not be read, so nothing is decided on it).
+function SkynetSong.listeners(singer)
+  local open, hidden, foes = {}, {}, 0
+  local me = normalizeUuidKey(singer)
+  for _, c in ipairs(Skynet_GetKnownCombatants(singer) or {}) do
+    local u = tostring(c)
+    local okE, enemy = pcall(Osi.IsEnemy, u, singer)
+    if normalizeUuidKey(u) ~= me and okE and enemy == 1 then
+      foes = foes + 1
+      local okD, dead = pcall(Osi.IsDead, u)
+      local okH, hp = pcall(Osi.GetHitpointsPercentage, u)
+      local okT, humanoid = pcall(Osi.IsTagged, u, SkynetSong.HUMANOID_TAG)
+      local out = (okD and dead == 1) or (okH and type(hp) == "number" and hp <= 0) or IsDowned(u)
+        or (okT and humanoid == 0) or Skynet_IsBystander(u) or IsInvokeDuplicityDuplicate(u)
+      if not out then
+        if Skynet_IsTargetUndetected(u) then hidden[#hidden + 1] = u else open[#open + 1] = u end
+      end
+    end
+  end
+  return open, hidden, foes
+end
+
+-- The chokepoint gate: no song for nobody (an illusion, a beast, only hidden characters).
+function SkynetSong.blocks(caster, spellId)
+  if not SkynetSong.isSong(spellId) then return false end
+  local ok, open, hidden, foes = pcall(SkynetSong.listeners, caster)
+  if not ok or foes == 0 or #open > 0 then return false end
+  log("  SONG BLOCKED: " .. tostring(spellId) .. " for " .. tostring(caster):sub(1, 30) .. " — nobody in view can hear it (" ..
+      #hidden .. " hidden)")
+  return true
+end
+
+function SkynetSong.statusOn(uuid)
+  local ok, found = pcall(function()
+    for _, sid in pairs(Ext.Entity.Get(uuid).StatusContainer.Statuses) do
+      if SkynetSong.isAura(sid) then return tostring(sid) end
+    end
+  end)
+  return ok and found or nil
+end
+
+function SkynetSong.stop(uuid, status, why)
+  SkynetSong.singing[uuid], SkynetSong.blind[uuid] = nil, nil
+  local ok, err = pcall(Osi.RemoveStatus, uuid, status)   -- the aura's own removal ends the concentration and frees its victims
+  log("  SONG STOPPED: " .. uuid:sub(1, 40) .. " stops singing (" .. tostring(status) .. ") — " .. why ..
+      (ok and "" or (" [RemoveStatus failed: " .. tostring(err) .. "]")))
+end
+
+-- A singing enemy's turn starts, whoever will play it.
+function SkynetSong.turnStarted(uuid)
+  local key = resolveUuid(uuid)
+  if key == "" then return end
+  local status = SkynetSong.statusOn(key)
+  if not status then SkynetSong.singing[key], SkynetSong.blind[key] = nil, nil return end
+  SkynetSong.singing[key] = status
+  local open, hidden = SkynetSong.listeners(key)
+  if #open == 0 then
+    if #hidden > 0 then SkynetSong.stop(key, status, "only hidden characters are left to hear it, so it can go and look for them") end
+    return
+  end
+  for _, u in ipairs(open) do
+    local ok, los = pcall(Osi.HasLineOfSight, key, u)   -- not the turn's sight cache: that is still last turn's here
+    if ok and los == 1 then SkynetSong.blind[key] = nil return end
+  end
+  SkynetSong.blind[key] = (SkynetSong.blind[key] or 0) + 1
+  if SkynetSong.blind[key] >= SkynetSong.BLIND_TURNS then
+    SkynetSong.stop(key, status, "nobody has come into its sight for " .. SkynetSong.BLIND_TURNS .. " turns")
+  end
+end
+
+-- StatusApplied: the base game AI sings too (Skynet's own casts are gated above).
+function SkynetSong.applied(uuid, status)
+  if not SkynetSong.isAura(status) then return end
+  local key = resolveUuid(uuid)
+  local okC, inCombat = pcall(Osi.IsInCombat, key)
+  if key == "" or not (okC and inCombat == 1) or Skynet_PlayerControlledReason(key) or not IsActualEnemy(key) then return end
+  SkynetSong.singing[key] = tostring(status)
+  SkynetSong.blind[key] = nil
+  local open, hidden = SkynetSong.listeners(key)
+  if #open == 0 and #hidden > 0 then SkynetSong.stop(key, tostring(status), "only hidden characters can hear it") end
+end
+
+-- CombatEnded: a song still going would pull whoever hears it straight back into combat.
+function SkynetSong.combatEnded()
+  Ext.Timer.WaitFor(1500, function()
+    for key, status in pairs(SkynetSong.singing) do
+      local okC, inCombat = pcall(Osi.IsInCombat, key)
+      if okC and inCombat ~= 1 then
+        if SkynetSong.statusOn(key) then SkynetSong.stop(key, status, "the fight is over")
+        else SkynetSong.singing[key], SkynetSong.blind[key] = nil, nil end
+      end
+    end
+  end)
+end
+
+-- The hand-off case for a character whose whole turn Skynet keeps: walk toward the nearest hostile in the fight (within
+-- this turn's movement), then end the turn when the walk is done. The base game AI is never given the turn.
+function Skynet_KeepTurnFallback(uuid, why)
+  local key = resolveUuid(uuid)
+  if key == "" then return end
+  local nearest, nearestD = nil, nil
+  for _, h in ipairs(Skynet_HostilesInFight(key)) do
+    local okD, d = pcall(Osi.GetDistanceTo, h, key)
+    -- PASS #98: never toward a party member Commander Zhalk may not fight (beyond 3 m)
+    -- PASS #109: nor toward someone hidden (it doesn't know where they are)
+    if okD and type(d) == "number" and (nearestD == nil or d < nearestD) and not (Skynet_LeashBlocks and Skynet_LeashBlocks(key, h))
+       and not Skynet_IsTargetUndetected(h) then
+      nearest, nearestD = h, d
+    end
+  end
+  local moved = false
+  if nearest and nearestD > 2.5 then
+    local okP, x, y, z = pcall(Osi.GetPosition, nearest)
+    if okP and x then
+      local okM, r = pcall(Skynet_MoveToPosition, key, x, y, z)
+      moved = okM and r == true
+    end
+  end
+  log("  KEEP TURN: " .. key:sub(1, 40) .. " is " .. tostring(why) .. " — Skynet keeps the turn (" ..
+      (nearest and string.format("nearest hostile %.1f m away, %s", nearestD, moved and "walking toward it" or "no walk ordered")
+        or "no hostile found in this fight") .. ") and ends it itself; the base game AI never gets it")
+  SkynetFC.finishWhenDone(key, true)
 end
 
 -- ==================== PASS #62: SPELL LIST ORDER, AID ACTIONS, LEFTOVER ACTIONS ====================
@@ -7956,6 +11029,22 @@ end
 
 -- spells: spell book ids in book order. Returns the list Skynet considers (see (1) above).
 function Skynet_OrderSpellList(spells, maxSpells)
+  -- PASS #92: a container spell (Chromatic Orb, Enlarge/Reduce...) does nothing itself; the spells inside it are what
+  -- can be cast, so they replace it. Shape-change containers stay as they are (the wild shape logic handles them).
+  if SkynetSpells then
+    local expanded = {}
+    for _, spellId in ipairs(spells or {}) do
+      local sp = SkynetSpells.read(spellId)
+      local sl = string.lower(tostring(spellId))
+      if sp and #(sp.children or {}) > 0 and not (sl:find("wildshape", 1, true) or sl:find("polymorph", 1, true)
+         or sl:find("shapechange", 1, true)) then
+        for _, child in ipairs(sp.children) do expanded[#expanded + 1] = child end
+      else
+        expanded[#expanded + 1] = spellId
+      end
+    end
+    spells = expanded
+  end
   local weapon, own, utility, unarmed, filler, seen = {}, {}, {}, {}, {}, {}
   for _, spellId in ipairs(spells or {}) do
     if not seen[spellId] then
@@ -7967,6 +11056,17 @@ function Skynet_OrderSpellList(spells, maxSpells)
       elseif string.lower(spellId):find("unarmedattack", 1, true) then unarmed[#unarmed + 1] = spellId
       else filler[#filler + 1] = spellId end
     end
+  end
+  -- PASS #92: the character's own spells most useful first, by what they really do (SkynetSpells: damage, then control,
+  -- heals, buffs, summons, self-buffs, movement), so the best of a long spell list make the cap. Ties keep book order.
+  if SkynetSpells and #own > 1 then
+    local bookPos = {}
+    for i, s in ipairs(own) do bookPos[s] = i end
+    table.sort(own, function(a, b)
+      local va, vb = SkynetSpells.rankValue(a), SkynetSpells.rankValue(b)
+      if va ~= vb then return va > vb end
+      return bookPos[a] < bookPos[b]
+    end)
   end
   local list = {}
   for _, s in ipairs(weapon) do list[#list + 1] = s end
@@ -8052,6 +11152,8 @@ function Skynet_SpendLeftoverBonus(enemyId, players, summonPairs)
     local usable = props and uc:find("bonusactionpoint", 1, true)
       and not Skynet_HasUsedLimitedSpell(enemyId, spell)
       and not LOSCache["__castThisTurn__" .. spell]
+      and not (SkynetOncePerTurn and SkynetOncePerTurn.used(enemyId, spell))   -- PASS #87
+      and not (Skynet_UselessActionWhy and Skynet_UselessActionWhy(enemyId, spell))   -- PASS #88
       and not Skynet_MobilityPattern(spell) and not Skynet_NeedsPositionTarget(spell)
       and not (Skynet_ExtraordinaryAllowed and not Skynet_ExtraordinaryAllowed(enemyId, spell))
     if usable then
@@ -8073,6 +11175,681 @@ function Skynet_SpendLeftoverBonus(enemyId, players, summonPairs)
   end
   log("  LEFTOVER BONUS: nothing useful — bonus action left unused (not handed to the base game AI)")
   return false
+end
+
+-- ==================== PASS #92: HEAL OR BUFF AN ALLY (spell reader) ====================
+-- Reported live (Grove raid 2026-12-04): Zevlor had no attack that reached a goblin and handed his whole turn over,
+-- although he could have buffed an ally; Skynet never healed or buffed anyone but the caster itself. SkynetSpells reads
+-- what each spell does; a spell it calls "support" (heals HP, or grants a combat boost - AC, attack/save bonus,
+-- temporary HP, resistance... - with no damage and nothing harmful) is cast here on an ally of the caster, never on
+-- someone it is fighting (Skynet_UseSpellOnTarget refuses that too).
+--   "noattack": no real attack reaches anyone this turn. Up to one action and one bonus action: heal the most hurt ally
+--               under 70% HP, otherwise buff an ally who doesn't have that buff yet (one next to a foe first; PASS #93:
+--               only an ally a foe can get at, a helpless one first - see Skynet_SupportRisk).
+--   "bonus":    after the turn's attack, a spare bonus action: a bonus-action heal for an ally under 50% HP, otherwise
+--               a bonus-action buff on an ally next to a foe.
+-- Never walks (only allies in the spell's range and line of sight), never a self-only spell (Self-prepare's job),
+-- never a downed ally for an enemy caster (the downed system decides those), never Help (#62), and every gate the
+-- attack choice uses still applies (limited uses, once per turn, concentration, spell slots...).
+Skynet_SupportHealBelow = { noattack = 70, bonus = 50 }
+Skynet_SupportEngagedM = 3.0
+
+-- PASS #93: a buff only goes on an ally a foe can get at, the most exposed first (user, Grove raid 2026-12-05: Zevlor,
+-- up on a ledge no goblin could reach, cast Sanctuary on himself while Barth lay tied up among the goblins - "it's best
+-- ... used on an ally ... that is at risk of getting attacked"). At risk: a foe next to it (3 m), a foe that can walk up
+-- and hit it this round (10 m), or a foe with a bow/crossbow that can see it (18 m). A helpless ally (tied up, can't
+-- act, prone, restrained) in a foe's reach comes before everyone. Nobody at risk, the caster included -> no buff.
+Skynet_SupportReachM = 10.0
+Skynet_SupportShotM = 18.0
+
+-- why an ally is helpless (tied up, can't act, prone, restrained), or nil
+function Skynet_SupportHelpless(u)
+  if SkynetTie and SkynetTie.tied then
+    local okT, st = pcall(SkynetTie.tied, u)
+    if okT and st then return "tied up" end
+  end
+  local why = nil
+  pcall(function()
+    local ent = Ext.Entity.Get(u)
+    local list = ent and ent.StatusContainer and ent.StatusContainer.Statuses
+    if not list then return end
+    for _, sid in pairs(list) do
+      local s = tostring(sid)
+      if Skynet_CantActStatus and Skynet_CantActStatus(s) then why = s:lower() return end
+      local okP, p = pcall(Osi.IsStatusFromGroup, s, "SG_Prone")
+      if okP and p == 1 then why = "prone" return end
+      local okR, r = pcall(Osi.IsStatusFromGroup, s, "SG_Restrained")
+      if okR and r == 1 then why = "restrained" return end
+    end
+  end)
+  return why
+end
+
+-- how exposed an ally is to `foes` this round: 0 = no foe can get at it; 30 = a foe next to it, 20 = a foe can reach
+-- it; +5 for every other foe that can; +40 when it is helpless. Returns the score and the words for the log.
+function Skynet_SupportRisk(u, foes)
+  local level, threats = 0, 0
+  for _, f in ipairs(foes or {}) do
+    local d = GetDistanceBetween(u, f) or 999
+    local lv = 0
+    if d <= Skynet_SupportEngagedM then lv = 3
+    elseif d <= Skynet_SupportReachM then lv = 2
+    elseif d <= Skynet_SupportShotM then
+      local okR, item = pcall(function() return Osi.GetEquippedItem(f, "Ranged Main Weapon") end)
+      if okR and item ~= nil and item ~= "" and CheckLineOfSight(f, u) then lv = 2 end
+    end
+    if lv > 0 then threats = threats + 1 end
+    if lv > level then level = lv end
+  end
+  if level == 0 then return 0, nil end
+  local helpless = Skynet_SupportHelpless(u)
+  local score = level * 10 + (threats - 1) * 5 + (helpless and 40 or 0)
+  return score, (level == 3 and "next to a foe" or "a foe can reach it") .. (helpless and (", " .. helpless) or "")
+end
+
+-- the support spells in the caster's whole spell book (containers opened)
+function Skynet_SupportCandidates(caster)
+  local list, seen = {}, {}
+  if not SkynetSpells then return list end
+  local function add(id)
+    if id and id ~= "" and not seen[id] and SkynetSpells.isSupport(id)
+       and not (Skynet_IsAidAction and Skynet_IsAidAction(id)) then
+      seen[id] = true
+      list[#list + 1] = id
+    end
+  end
+  pcall(function()
+    for _, sp in ipairs(Ext.Entity.Get(caster).SpellBook.Spells) do
+      local id = sp.Id and sp.Id.OriginatorPrototype and tostring(sp.Id.OriginatorPrototype)
+      if id then
+        add(id)
+        for _, child in ipairs(SkynetSpells.read(id).children or {}) do add(child) end
+      end
+    end
+  end)
+  return list
+end
+
+-- true when `other` is on the caster's side (the caster itself included)
+function Skynet_SupportSameSide(caster, other)
+  if not other or other == "" then return false end
+  if SkynetSpells and SkynetSpells.key(other) == SkynetSpells.key(caster) then return true end
+  local okE, en = pcall(function() return Osi.IsEnemy(caster, other) end)
+  if okE and (en == 1 or en == true) then return false end
+  local okA, al = pcall(function() return Osi.IsAlly(caster, other) end)
+  if okA and (al == 1 or al == true) then return true end
+  if IsActualAlly(caster) then
+    return (IsActualAlly(other) or IsPlayerCharacterSafe(other)) and true or false
+  end
+  return IsActualEnemy(other) and true or false
+end
+
+-- the gates the attack choice uses, for a support spell
+function Skynet_SupportSpellUsable(caster, spell, sp)
+  if Skynet_HasUsedLimitedSpell(caster, spell) then return false end
+  if LOSCache["__castThisTurn__" .. spell] then return false end
+  if SkynetOncePerTurn and SkynetOncePerTurn.used(caster, spell) then return false end
+  if Skynet_UselessActionWhy and Skynet_UselessActionWhy(caster, spell) then return false end
+  if Skynet_ExtraordinaryAllowed and not Skynet_ExtraordinaryAllowed(caster, spell) then return false end
+  if sp.concentration and Skynet_IsAlreadyConcentrating(caster) then return false end
+  if not SkynetSpells.canPay(caster, spell) then return false end
+  return true
+end
+
+-- One heal or buff on an ally. Returns "action" / "bonus" (what it spent) or nil.
+function Skynet_PlanSupport(caster, mode, actionLeft, bonusLeft)
+  if not SkynetSpells or not caster or caster == "" then return nil end
+  actionLeft, bonusLeft = actionLeft or 0, bonusLeft or 0
+  local bonusFree = bonusLeft > 0 and SkynetSpells.bonusUsed(caster) == 0
+  if mode == "bonus" and not bonusFree then return nil end
+  if actionLeft <= 0 and not bonusFree then return nil end
+  local spells = Skynet_SupportCandidates(caster)
+  if #spells == 0 then return nil end
+
+  -- who is on the caster's side, who it is fighting
+  local okC, combatants = pcall(Skynet_GetKnownCombatants, caster)
+  local everyone = { caster }
+  for _, c in ipairs(okC and combatants or {}) do everyone[#everyone + 1] = safeStr(c) end
+  local allies, foes, seenK = {}, {}, {}
+  for _, u in ipairs(everyone) do
+    local k = SkynetSpells.key(u)
+    if u ~= "" and k ~= "" and not seenK[k] then
+      seenK[k] = true
+      local okD, dead = pcall(function() return Osi.IsDead(u) end)
+      if not (okD and (dead == 1 or dead == true)) then
+        local okE, en = pcall(function() return Osi.IsEnemy(caster, u) end)
+        if okE and (en == 1 or en == true) then
+          foes[#foes + 1] = u
+        elseif Skynet_SupportSameSide(caster, u) then
+          allies[#allies + 1] = u
+        end
+      end
+    end
+  end
+  local riskMemo = {}
+  local function riskOf(u)   -- PASS #93
+    if not riskMemo[u] then
+      local s, w = Skynet_SupportRisk(u, foes)
+      riskMemo[u] = { s, w }
+    end
+    return riskMemo[u][1], riskMemo[u][2]
+  end
+
+  local casterKey = SkynetSpells.key(caster)
+  local casterIsEnemy = not IsActualAlly(caster)
+  local healBelow = Skynet_SupportHealBelow[mode] or 50
+  local best, bestScore, bestTarget, bestKind, bestWhy = nil, -1, nil, nil, nil
+  for _, spell in ipairs(spells) do
+    local sp = SkynetSpells.read(spell)
+    local kind = Skynet_SpellCostKind(spell, caster)
+    local payable = (kind == "bonus" and bonusFree) or (kind == "action" and actionLeft > 0 and mode ~= "bonus")
+    if payable and sp.targets ~= "self" and Skynet_SupportSpellUsable(caster, spell, sp) then
+      local props = GetSpellProperties(spell, caster)
+      local range = props and props.rangeMeters or 0
+      local shout = sp.spellType == "shout"
+      for _, a in ipairs(allies) do
+        local isSelf = SkynetSpells.key(a) == casterKey
+        local downed = IsDowned(a)
+        if not (isSelf and sp.notSelf) and not (downed and casterIsEnemy) then
+          local dist = isSelf and 0 or GetDistanceBetween(caster, a)
+          local inRange
+          -- PASS #102: a touch heal / buff (Cure Wounds 1.5 m, edge to edge) only from where it stands - never walks
+          if shout then inRange = dist <= math.max(sp.area or 0, 0)
+          else inRange = dist <= ((props and Skynet_SpellReach and Skynet_SpellReach(props, caster, a)) or range) end
+          if inRange and (isSelf or (props and props.ignoresVisionBlock) or CheckLineOfSight(caster, a)) then
+            local score, why = nil, nil
+            if sp.support == "heal" then
+              local hp = downed and 0 or (Skynet_HpPct(a) or 100)
+              if hp < healBelow then
+                -- heals come before any buff; the most hurt ally first, then the bigger heal, then the cheaper cost
+                score = 100 + (100 - hp) * 2 + math.min(sp.heal or 0, 30) + (kind == "bonus" and 5 or 0)
+                why = string.format("heal, %d%% HP%s", math.floor(hp), downed and " (downed)" or "")
+              end
+            elseif sp.support == "buff" and not downed
+                   and not (SkynetGates and SkynetGates.targetAffected(a, spell)) then
+              -- PASS #93: only an ally a foe can get at (never one out of the fight, the caster included), the most
+              -- exposed first; a spare bonus action only for one next to a foe or helpless in a foe's reach
+              local risk, riskWhy = riskOf(a)
+              if risk > 0 and (mode == "noattack" or risk >= 30) then
+                score = math.max(0, (sp.value or 250) - 250) + risk - dist * 0.5 - (isSelf and 10 or 0)
+                why = "buff, " .. tostring(riskWhy)
+              end
+            end
+            if score and score > bestScore then
+              best, bestScore, bestTarget, bestKind, bestWhy = spell, score, a, kind, why
+            end
+          end
+        end
+      end
+    end
+  end
+  if not best then return nil end
+  local ok, refused = Skynet_UseSpellOnTarget(caster, bestTarget, best)
+  if not ok then
+    log("  SUPPORT: " .. best .. " on " .. tostring(bestTarget):sub(1, 30) .. " was refused (" .. tostring(refused) .. ")")
+    return nil
+  end
+  LOSCache["__castThisTurn__" .. best] = true
+  log(string.format("  SUPPORT (%s): %s casts %s on %s — %s (%s)", mode, tostring(caster):sub(1, 30), best,
+    tostring(bestTarget):sub(1, 30), tostring(bestWhy), tostring(bestKind)))
+  return bestKind
+end
+
+-- Up to one action and one bonus action of support ("bonus" mode: one bonus action). Returns actions, bonus actions used.
+function Skynet_PlanSupportTurn(caster, mode, actionLeft, bonusLeft)
+  local usedA, usedB = 0, 0
+  for _ = 1, 2 do
+    local cost = Skynet_PlanSupport(caster, mode, (actionLeft or 0) - usedA, (bonusLeft or 0) - usedB)
+    if cost == "action" then usedA = usedA + 1
+    elseif cost == "bonus" then usedB = usedB + 1
+    else break end
+    if mode == "bonus" then break end
+  end
+  return usedA, usedB
+end
+
+-- The normal end of a planned turn, for the early exits that queued something (a support cast with no attack, or a
+-- turn whose actions were all used before the attack phase): spend what Skynet's ledger used (#89) and let SkynetFC
+-- wait for the queue, instead of handing the base game AI a turn whose actions the forced casts left unspent.
+function Skynet_FinishPlannedTurn(enemyId, actionLeft, bonusLeft, peakAction, peakBonus)
+  actionLeft, bonusLeft = math.max(0, actionLeft or 0), math.max(0, bonusLeft or 0)
+  if SkynetSpent then SkynetSpent[resolveUuid(enemyId)] = nil end
+  if Skynet_SpendRealActionPoints then Skynet_SpendRealActionPoints(enemyId, actionLeft, bonusLeft) end
+  SkynetFC.ledger[enemyId] = {
+    spentAction = math.max(0, (peakAction or actionLeft) - actionLeft),
+    spentBonus = math.max(0, (peakBonus or bonusLeft) - bonusLeft),
+    action = actionLeft,
+    bonus = bonusLeft,
+  }
+  SkynetFC.completed[enemyId] = true
+  if SkynetGates then SkynetGates.noteLedger(enemyId, actionLeft, bonusLeft) end
+end
+
+-- ==================== PASS #96: NO DASH WITHOUT A WALKING ROUTE ====================
+-- Dash/Sprint only give more walking. Before Skynet spends one, it asks the game's pathfinder (SkynetMove.route, the
+-- same route every walk uses since #64) for a route to the nearest foes; none -> the Dash would reach nobody.
+Skynet_DashRouteFoes = 4   -- how many of the nearest foes are asked about
+
+function Skynet_IsRunSpell(spell)
+  local s = string.lower(tostring(spell or ""))
+  return (s:find("dash", 1, true) or s:find("sprint", 1, true)) and true or false
+end
+
+-- true: a walking route to at least one foe (and that foe); false: the pathfinder answered for every foe asked and
+-- none has a route; nil: it can't be told (no pathfinder, no positions) - then nothing is blocked.
+function Skynet_GroundRouteToFoe(enemyId, foes)
+  local okL, hasPath = pcall(function()
+    return Ext.Level and Ext.Level.BeginPathfindingImmediate and Ext.Level.FindPath and true or false
+  end)
+  if not (okL and hasPath) or not (SkynetMove and SkynetMove.route) then return nil end
+  local list = {}
+  for _, f in ipairs(foes or {}) do
+    local id = tostring(f)
+    if id ~= "" and IsValidTarget(enemyId, id) then
+      local d = GetDistanceBetween(enemyId, id)
+      if d then list[#list + 1] = { id = id, d = d } end
+    end
+  end
+  table.sort(list, function(a, b) return a.d < b.d end)
+  -- PASS #98: Commander Zhalk with no foe he may fight (party members beyond 3 m don't count): nowhere to run to
+  if #list == 0 and SkynetLeash and SkynetLeash.of(enemyId) then
+    log("  ROUTE CHECK: no foe " .. SkynetLeash.of(enemyId).name .. " may fight — no run")
+    return false
+  end
+  local asked = 0
+  for i = 1, math.min(#list, Skynet_DashRouteFoes) do
+    local id = list[i].id
+    local okP, fx, fy, fz = pcall(function() return Osi.GetPosition(id) end)
+    if okP and fx then
+      -- a standing spot next to the foe (the foe's own spot is taken), as Skynet_MoveToPosition does
+      local okV, vx, vy, vz = pcall(function() return Osi.FindValidPosition(fx, fy, fz, 2.0, enemyId, 1) end)
+      if okV and vx then fx, fy, fz = vx, vy, vz end
+      asked = asked + 1
+      local okR, nodes = pcall(SkynetMove.route, enemyId, fx, fy, fz)
+      if okR and nodes then return true, id end
+    end
+  end
+  if asked == 0 then return nil end
+  log(string.format("  ROUTE CHECK: the game has no walking route to any of the %d nearest foe(s)", asked))
+  return false
+end
+
+-- ==================== PASS #97: A MELEE TARGET STANDING IN A HAZARD ====================
+-- Grove raid 2026-12-05: a goblin walked into the fire Shadowheart stood in to hit her with its weapon, and the
+-- flames killed it later. The game's own route-finder (every walk goes through it since #64) steers around fire, but
+-- when the foe itself stands in it, the spot next to the foe is in the fire too. Skynet's older hazard code
+-- (Skynet_IsPositionSafe & co.) calls Osi.GetSurfacesInArea / GetSurfaceAtPosition / GetSurfaceChargeAtPosition, which
+-- BG3 doesn't have, so it never saw a surface. User: "I wouldn't say Skynet should stop the attack, but compare to
+-- other options: does it have fire resistance, can it attack from range, what is its HP level, can it use Ready Attack
+-- or Overwatch ... it could even try the melee attack on someone else who is not on a fire surface". So, before a
+-- melee fighter walks up to the nearest foe:
+--   1. the foe it would stand next to: the surface on that spot (Ext.Level.GetTileDebugInfo; else what the foe
+--      stands in, Osi.GetSurfaceGroundAt / GetSurfaceCloudAt) and what it would cost (SkynetHazard.COST: expected
+--      damage, or the risk of falling prone / held / blinded / losing the turn), times its own resistance (immune 0,
+--      resistant 1/2, vulnerable 2); nothing if it already stands in that surface;
+--   2. another foe it can reach this turn on safe ground -> that one;
+--   3. (a ranged attack that reaches was already preferred: Skynet only walks when none does);
+--   4. otherwise it walks in only when the cost is at most half its current HP (three quarters when the foe is nearly
+--      dead), half that again when an ally archer can already shoot that foe, and a third of it when it could ready an
+--      attack (Ready Attack / Overwatch) instead; never when the cost reaches its HP, never into lava or a chasm.
+--      Held back: it readies Ready Attack / Overwatch if it can, or heals/buffs an ally (#92), and Skynet ends the turn
+--      itself (the base game AI would walk straight in).
+-- Ranged fighters are not affected (they stop at range; the route goes round the fire).
+SkynetHazard = SkynetHazard or {}
+SkynetHazard.STAND_M = 1.2          -- the attacker stands this far from the foe, on its own side
+SkynetHazard.WORTH = 0.5            -- share of its current HP a hazard may cost, nothing better to do
+SkynetHazard.WORTH_KILL = 0.75      -- ... when the foe is nearly dead
+SkynetHazard.KILL_PCT = 25          -- "nearly dead": foe at or under this HP %
+SkynetHazard.ARCHER_MULT = 0.5      -- an ally with a ranged weapon can already shoot that foe
+SkynetHazard.STANCE_MULT = 0.3      -- it could ready an attack instead
+SkynetHazard.HP_UNKNOWN = 20        -- its HP when it can't be read
+SkynetHazard.ARCHER_M = 18.0
+-- surface -> expected cost (HP) and the damage type a resistance changes; never = never walk in
+SkynetHazard.COST = {
+  Fire = { cost = 5, dmg = "Fire" }, TrialFire = { cost = 5, dmg = "Fire" }, Hellfire = { cost = 10, dmg = "Fire" },
+  Lava = { never = true }, Chasm = { never = true },
+  Acid = { cost = 3, dmg = "Acid" }, CausticBrine = { cost = 4, dmg = "Acid" }, InvisibleGithAcid = { cost = 3, dmg = "Acid" },
+  WaterElectrified = { cost = 5, dmg = "Lightning" }, BloodElectrified = { cost = 5, dmg = "Lightning" },
+  WaterCloudElectrified = { cost = 5, dmg = "Lightning" },
+  WaterFrozen = { cost = 3 }, BloodFrozen = { cost = 3 }, IceCloud = { cost = 3 }, Grease = { cost = 3 },
+  Web = { cost = 5 }, InvisibleWeb = { cost = 5 }, Vines = { cost = 4 },
+  ShadowCursedVines = { cost = 5, dmg = "Necrotic" }, BlackTentacles = { cost = 8, dmg = "Bludgeon" },
+  SpikeGrowth = { cost = 5, dmg = "Piercing" }, BladeBarrier = { cost = 15, dmg = "Slashing" },
+  Poison = { cost = 3, dmg = "Poison" }, WyvernPoison = { cost = 5, dmg = "Poison" },
+  PurpleWormPoison = { cost = 12, dmg = "Poison" }, SerpentVenom = { cost = 5, dmg = "Poison" },
+  PoisonCloud = { cost = 4, dmg = "Poison" }, CloudkillCloud = { cost = 20, dmg = "Poison" },
+  Cloudkill6Cloud = { cost = 25, dmg = "Poison" }, MaliceCloud = { cost = 5, dmg = "Necrotic" },
+  StinkingCloud = { cost = 8 }, DrowPoisonCloud = { cost = 10 }, CrawlerMucusCloud = { cost = 8 },
+  DarknessCloud = { cost = 3 }, VoidCloud = { cost = 5 },
+  SporeBlackCloud = { cost = 4 }, SporeGreenCloud = { cost = 4 }, SporeWhiteCloud = { cost = 3 }, SporePinkCloud = { cost = 3 },
+}
+
+-- a surface name as the game gives it ("Fire", "SurfaceFire", an enum value) -> "Fire"; nil for none
+function SkynetHazard.norm(v)
+  if v == nil then return nil end
+  local s = nil
+  pcall(function() if type(v) == "userdata" and v.Label then s = tostring(v.Label) end end)
+  s = s or tostring(v)
+  s = s:gsub("^SurfaceType[:%.%s]*", ""):gsub("^Surface(%u)", "%1")
+  if s == "" or s == "None" or s == "Surface" or s == "Sentinel" or s:find("^%d+$") then return nil end
+  return s
+end
+
+-- the cost entry for a surface name (mod surfaces by their name), or nil when it does no harm
+function SkynetHazard.info(name)
+  if not name then return nil end
+  local e = SkynetHazard.COST[name]
+  if e then return e end
+  local s = name:lower()
+  if s:find("lava", 1, true) or s:find("chasm", 1, true) then return SkynetHazard.COST.Lava end
+  if s:find("holyfire", 1, true) or s:find("potion", 1, true) then return nil end
+  if s:find("hellfire", 1, true) then return SkynetHazard.COST.Hellfire end
+  if s:find("fire", 1, true) then return SkynetHazard.COST.Fire end
+  if s:find("cloudkill", 1, true) then return SkynetHazard.COST.CloudkillCloud end
+  if s:find("electrified", 1, true) then return SkynetHazard.COST.WaterElectrified end
+  if s:find("acid", 1, true) then return SkynetHazard.COST.Acid end
+  if s:find("web", 1, true) then return SkynetHazard.COST.Web end
+  if s:find("poison", 1, true) or s:find("venom", 1, true) then return SkynetHazard.COST.Poison end
+  if s:find("spike", 1, true) then return SkynetHazard.COST.SpikeGrowth end
+  if s:find("grease", 1, true) then return SkynetHazard.COST.Grease end
+  if s:find("frozen", 1, true) then return SkynetHazard.COST.WaterFrozen end
+  return nil
+end
+
+-- the ground and cloud surface on a tile; nil when the tile can't be read
+function SkynetHazard.tileAt(x, y, z)
+  local okT, tile = pcall(function() return Ext.Level.GetTileDebugInfo({ x, y, z }) end)
+  if not okT or tile == nil then return nil end
+  local g, c = nil, nil
+  pcall(function() g = SkynetHazard.norm(tile.GroundSurface) end)
+  pcall(function() c = SkynetHazard.norm(tile.CloudSurface) end)
+  return { g, c }
+end
+
+-- the ground and cloud surface a character stands in (empty list when none; nil when it can't be read)
+function SkynetHazard.under(uuid)
+  local okG, g = pcall(function() return Osi.GetSurfaceGroundAt(uuid) end)
+  local okC, c = pcall(function() return Osi.GetSurfaceCloudAt(uuid) end)
+  if not okG and not okC then return nil end
+  return { okG and SkynetHazard.norm(g) or nil, okC and SkynetHazard.norm(c) or nil }
+end
+
+-- damage multiplier from the character's own resistances (immune 0, resistant 0.5, vulnerable 2)
+function SkynetHazard.resist(uuid, dmg)
+  local idx = dmg and ASI_DamageTypeId[dmg]
+  if not idx then return 1 end
+  local mult = 1
+  pcall(function()
+    local tags = Ext.Entity.Get(uuid).Resistances.Resistances[idx]
+    for _, t in ipairs(tags) do
+      local s = tostring(t)
+      if s:find("Immune", 1, true) then mult = 0 return end
+      if s:find("Resistant", 1, true) then mult = math.min(mult, 0.5) end
+      if s:find("Vulnerable", 1, true) and mult == 1 then mult = 2 end
+    end
+  end)
+  return mult
+end
+
+function SkynetHazard.hp(uuid)
+  local okH, hp = pcall(function() return Ext.Entity.Get(uuid).Health.Hp end)
+  if okH and type(hp) == "number" then return hp end
+  return nil
+end
+
+-- What walking up to hit `target` would cost `attacker`: cost (HP; math.huge = never), the surface's name
+-- (nil = no hazard), how it was read ("next to it" = the tile; "under it" = the foe's own spot).
+function SkynetHazard.meleeCost(attacker, target)
+  local names, how = nil, nil
+  local okA, ax, ay, az = pcall(function() return Osi.GetPosition(attacker) end)
+  local okB, bx, by, bz = pcall(function() return Osi.GetPosition(target) end)
+  if okA and okB and type(ax) == "number" and type(bx) == "number" then
+    local dx, dz = ax - bx, az - bz
+    local d = math.sqrt(dx * dx + dz * dz)
+    local f = d > 0.01 and SkynetHazard.STAND_M / d or 0
+    names = SkynetHazard.tileAt(bx + dx * f, by, bz + dz * f)
+    how = "next to it"
+  end
+  if names == nil then
+    names = SkynetHazard.under(target)
+    how = "under it"
+  end
+  if names == nil then return 0, nil, nil end
+  local mine = SkynetHazard.under(attacker) or {}
+  local worst, worstName = 0, nil
+  for i = 1, 2 do
+    local n = names[i]
+    local e = SkynetHazard.info(n)
+    if e and n ~= mine[1] and n ~= mine[2] then   -- already standing in it: nothing new
+      local c = e.never and math.huge or (e.cost * SkynetHazard.resist(attacker, e.dmg))
+      if c > worst then worst, worstName = c, n end
+    end
+  end
+  return worst, worstName, how
+end
+
+-- a Ready Attack / Overwatch it could use now instead, or nil
+function SkynetHazard.stance(enemyId)
+  for _, s in ipairs(GetEnemyAvailableSpells(enemyId) or {}) do
+    if Skynet_IsReadyStance(s) and not Skynet_HasUsedLimitedSpell(enemyId, s)
+       and not (Skynet_UselessActionWhy and Skynet_UselessActionWhy(enemyId, s))
+       and not (SkynetOncePerTurn and SkynetOncePerTurn.used(enemyId, s))
+       and not (SkynetSpells and SkynetSpells.canPay and not SkynetSpells.canPay(enemyId, s)) then
+      return s
+    end
+  end
+  return nil
+end
+
+-- an ally of the attacker with a ranged weapon that can already shoot `target`, or nil
+function SkynetHazard.archer(attacker, target)
+  local okC, list = pcall(Skynet_GetKnownCombatants, attacker)
+  local me, them = resolveUuid(attacker), resolveUuid(target)
+  for _, c in ipairs(okC and list or {}) do
+    local u = safeStr(c)
+    local k = resolveUuid(u)
+    if u ~= "" and k ~= me and k ~= them then
+      local okD, dead = pcall(function() return Osi.IsDead(u) end)
+      local okE, foeOfTarget = pcall(function() return Osi.IsEnemy(u, target) end)
+      local okM, foeOfMe = pcall(function() return Osi.IsEnemy(u, attacker) end)
+      if not (okD and dead == 1) and okE and foeOfTarget == 1 and not (okM and foeOfMe == 1) then
+        local okR, bow = pcall(function() return Osi.GetEquippedItem(u, "Ranged Main Weapon") end)
+        if okR and bow ~= nil and bow ~= "" and (GetDistanceBetween(u, target) or 999) <= SkynetHazard.ARCHER_M
+           and CheckLineOfSight(u, target) then
+          return u
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- walk in anyway? -> true/false and the words for the log
+function SkynetHazard.verdict(enemyId, target, cost, surface)
+  if cost == math.huge then return false, surface .. " is deadly" end
+  local hp = SkynetHazard.hp(enemyId)
+  if hp and cost >= hp then return false, string.format("%s would cost ~%.0f of its %.0f HP", surface, cost, hp) end
+  hp = hp or SkynetHazard.HP_UNKNOWN
+  local tpct = Skynet_HpPct(target)
+  local low = tpct ~= nil and tpct <= SkynetHazard.KILL_PCT
+  local limit = low and SkynetHazard.WORTH_KILL or SkynetHazard.WORTH
+  local words = { low and string.format("the foe is nearly dead (%d%%)", math.floor(tpct)) or "nothing better to do" }
+  local archer = SkynetHazard.archer(enemyId, target)
+  if archer then
+    limit = limit * SkynetHazard.ARCHER_MULT
+    words[#words + 1] = "an ally archer can shoot it (" .. archer:sub(1, 24) .. ")"
+  end
+  local stance = SkynetHazard.stance(enemyId)
+  if stance then
+    limit = limit * SkynetHazard.STANCE_MULT
+    words[#words + 1] = "it could ready " .. stance .. " instead"
+  end
+  local go = cost <= hp * limit
+  return go, string.format("%s costs ~%.1f of its %.0f HP, limit %.1f (%s)", surface, cost, hp, hp * limit,
+    table.concat(words, "; ")), stance
+end
+
+-- Called once before a melee fighter walks this turn. nil: nothing to weigh (the walk goes to the nearest foe as
+-- before). Otherwise { target = id, switched / go = true } or { hold = true, why = ..., stance = spell }.
+function Skynet_HazardPlanWalk(enemyId, players, bestSpell)
+  local key = resolveUuid(enemyId)
+  LOSCache["__hzWalk__" .. key] = nil
+  LOSCache["__hzGo__" .. key] = nil   -- PASS #102: the foe in a hazard this planner says is worth walking in for
+  local wi = Skynet_GetCasterWeaponRangeInfo(enemyId)
+  if wi and wi.isRanged then return nil end
+  local foes = {}
+  for _, p in ipairs(players or {}) do
+    local id = tostring(p)
+    if id ~= "" and IsValidTarget(enemyId, id) then foes[#foes + 1] = { id = id, d = GetDistanceBetween(enemyId, id) or 999 } end
+  end
+  if #foes == 0 then return nil end
+  table.sort(foes, function(a, b) return a.d < b.d end)
+  local nearest = foes[1]
+  if nearest.d <= 2.0 then return nil end   -- already next to a foe: no walk
+  local cost, surface, how = SkynetHazard.meleeCost(enemyId, nearest.id)
+  if cost <= 0 or not surface then return nil end
+  log(string.format("  HAZARD: the nearest foe %s (%.1f m) — %s %s", nearest.id:sub(1, 30), nearest.d, surface, how))
+  local move = GetCreatureMovementSpeed(enemyId) or 9
+  if Skynet_IsRunSpell and Skynet_IsRunSpell(bestSpell) then move = move * 2 end
+  for i = 2, #foes do
+    local f = foes[i]
+    if f.d <= move + 1.5 then
+      local c2 = SkynetHazard.meleeCost(enemyId, f.id)
+      if c2 <= 0 then
+        LOSCache["__hzWalk__" .. key] = f.id
+        log(string.format("  HAZARD: goes for %s instead (%.1f m, no hazard, within this turn's %.0f m)", f.id:sub(1, 30), f.d, move))
+        return { target = f.id, switched = true }
+      end
+    end
+  end
+  local go, why, stance = SkynetHazard.verdict(enemyId, nearest.id, cost, surface)
+  if go then
+    log("  HAZARD: walks in anyway — " .. why)
+    LOSCache["__hzGo__" .. key] = nearest.id
+    return { target = nearest.id, go = true }
+  end
+  log("  HAZARD HOLD: " .. why)
+  return { hold = true, why = why, stance = stance, target = nearest.id }
+end
+
+-- the foe a walk goes to this turn: the hazard planner's pick, else the nearest (Skynet_FindNearestPlayer)
+function Skynet_WalkTarget(enemyId, players)
+  local pick = LOSCache["__hzWalk__" .. resolveUuid(enemyId)]
+  if pick and IsValidTarget(enemyId, pick) then return pick, GetDistanceBetween(enemyId, pick) end
+  return Skynet_FindNearestPlayer(enemyId, players)
+end
+
+Skynet_HazardHoldTurn = Skynet_HazardHoldTurn or {}   -- resolved uuid -> why, this turn: Skynet ends the turn itself
+
+-- ==================== PASS #102: WALK UP, THEN STRIKE ====================
+-- A weapon strike or touch spell (see the PASS #102 block above GetSpellProperties) reaches a foe the caster can walk
+-- up to this turn, and Skynet orders that walk itself right before the cast. Until now every strike counted as
+-- reaching 9 m and the game walked the caster in on its own: a story walk Skynet never planned (no movement check,
+-- no hazard check, the #81 opportunity-attack rule ignored). The walk: the game's own route to a spot next to the
+-- foe, within the movement left this turn (SkynetMove ledger); not when another walk is already queued this turn
+-- (then only what it reaches from where that walk ends), never for a heal or buff (#92: support never walks), never
+-- while it can't move or stays by its captive (#84), never to a foe standing in a hazard unless the #97 planner said
+-- it is worth it, never out of another foe's reach (#81: unless Disengaged, a high-AC bait, or a smart enemy vs a foe
+-- who lets those go).
+
+-- How far casterId walks to get spellId onto targetId this turn (dist / reach: centre to centre, now and the
+-- spell's), or nil and why not.
+function Skynet_WalkInReach(casterId, targetId, spellId, props, dist, reach)
+  local key, tkey = resolveUuid(casterId), resolveUuid(targetId)
+  if key == "" or tkey == "" or key == tkey then return nil, "no target" end
+  if SkynetSpells and SkynetSpells.isSupport and SkynetSpells.isSupport(spellId) then
+    return nil, "a heal or buff: it never walks to cast one"
+  end
+  local L = SkynetMove and SkynetMove.ledger[key]
+  if not L then return nil, "not planning its turn" end
+  if L.blocked then return nil, "a walk was undone this turn" end
+  if (L.pending or 0) > 0 then return nil, "it is already walking this turn" end
+  local avail = (L.base or 0) + (L.bonus or 0) - (L.spent or 0)
+  dist = dist or GetDistanceBetween(key, tkey)
+  reach = reach or (props and props.rangeMeters) or 1.5
+  if dist - reach > avail + 0.5 then
+    return nil, string.format("%.1f m out of reach, %.1f m of movement left", dist - reach, avail)
+  end
+  local ck = "__walkIn__" .. key .. "|" .. tkey
+  local r = LOSCache[ck]
+  if r == nil then
+    local okR, res = pcall(Skynet_WalkInRoute, key, tkey)
+    r = (okR and type(res) == "table") and res or { why = "the walk could not be worked out" }
+    LOSCache[ck] = r
+  end
+  if r.why then return nil, r.why end
+  if r.hazard and LOSCache["__hzGo__" .. key] ~= tkey then
+    return nil, "the foe stands in " .. r.hazard .. " (the hazard planner decides, #97)"
+  end
+  local need = math.max(0, r.len - math.max(0, reach - r.spot))
+  if need > avail then
+    return nil, string.format("a %.1f m walk, %.1f m of movement left", need, avail)
+  end
+  return need
+end
+
+-- The part that doesn't depend on the spell, once per turn per caster and foe: { len, spot[, hazard] } (the route to
+-- a spot next to the foe, that spot's distance from the foe, the surface the foe stands in) or { why }.
+function Skynet_WalkInRoute(key, tkey)
+  if IsMovementRestricted(key) then return { why = "it can't move (status)" } end
+  if Skynet_TieStays and Skynet_TieStays(key) then return { why = "it stays by the party member it is tying up" } end
+  local foes = SkynetReach.foes[key]
+  if not foes then return { why = "no foe list this turn" } end
+  local others = {}
+  for _, th in ipairs(Skynet_RetreatProvokers(key, foes) or {}) do
+    if resolveUuid(th.id) ~= tkey then others[#others + 1] = th end
+  end
+  if #others > 0 and not Skynet_RetreatVerdict(key, others) then
+    return { why = "walking there would leave " .. tostring(others[1].id):sub(1, 30) .. "'s reach (opportunity attack, #81)" }
+  end
+  local okP, fx, fy, fz = pcall(function() return Osi.GetPosition(tkey) end)
+  local me = SkynetMove.pos(key)
+  if not (okP and type(fx) == "number" and me) then return { why = "positions can't be read" } end
+  local sx, sy, sz = fx, fy, fz
+  local okV, vx, vy, vz = pcall(function() return Osi.FindValidPosition(fx, fy, fz, 2.0, key, 1) end)
+  if okV and type(vx) == "number" then sx, sy, sz = vx, vy, vz end
+  local okR, nodes = pcall(SkynetMove.route, key, sx, sy, sz)
+  if not okR or not nodes then return { why = "the game has no walking route there" } end
+  local len
+  if #nodes >= 2 then
+    len = SkynetMove.routeLength(nodes)
+  elseif math.abs(sy - me[2]) <= 1.5 then
+    len = SkynetMove.dist3(me, { sx, sy, sz })
+  else
+    return { why = "the route can't be read and the foe is on another level" }
+  end
+  local res = { len = len, spot = math.sqrt((sx - fx) ^ 2 + (sz - fz) ^ 2) }
+  if SkynetHazard and SkynetHazard.meleeCost then
+    local okH, cost, surface = pcall(SkynetHazard.meleeCost, key, tkey)
+    if okH and type(cost) == "number" and cost > 0 then res.hazard = tostring(surface or "a hazard") end
+  end
+  return res
+end
+
+-- Right before a targeted cast (Skynet_UseSpellOnTarget): a weapon strike / touch spell at a foe out of reach walks up
+-- first. true = cast now; false, why = out of reach with no walk this turn (refused: the game would walk it in itself).
+function Skynet_WalkUpBeforeCast(caster, target, spellId)
+  local key, tkey = resolveUuid(caster), resolveUuid(target)
+  if key == "" or tkey == "" or key == tkey then return true end
+  local props = GetSpellProperties(spellId, key)
+  if not props or not props.touch then return true end
+  if Skynet_IsCharacterTarget and not Skynet_IsCharacterTarget(tkey) then return true end
+  local dist = GetDistanceBetween(key, tkey)
+  local reach = Skynet_SpellReach(props, key, tkey)
+  if dist <= reach + SkynetReach.CAST_SLACK then return true end
+  local need, why = Skynet_WalkInReach(key, tkey, spellId, props, dist, reach)
+  if not need then
+    return false, string.format("%.1f m away, reaches %.1f m; %s", dist, reach, tostring(why))
+  end
+  local okP, fx, fy, fz = pcall(function() return Osi.GetPosition(tkey) end)
+  if not (okP and type(fx) == "number") then return false, "the foe's position can't be read" end
+  log(string.format("  WALK UP: %s walks about %.1f m to %s for %s", key:sub(1, 30), need, tkey:sub(1, 30), tostring(spellId)))
+  if not Skynet_MoveToPosition(key, fx, fy, fz) then return false, "the walk up was not ordered" end
+  local after = GetDistanceBetween(key, tkey)
+  if after > reach + SkynetReach.CAST_SLACK then
+    return false, string.format("the walk ends %.1f m away (reaches %.1f m)", after, reach)
+  end
+  return true
 end
 
 -- ==================== PASS #65: UNLOADED CROSSBOWS COST A BONUS ACTION TOO (apcs_RestSystem) ====================
@@ -8181,6 +11958,23 @@ function Skynet_XbowBeginTurn(uuid)
   Skynet_LedgerBonus[key] = nil
 end
 
+-- PASS #101: why a bonus-action buff must wait (a reason) or nil. The crossbow is unloaded, there are arrows to shoot,
+-- and the turn's plan is that shot - or no attack reaches yet (a foe may still come into range, or the base game AI
+-- gets the turn and shoots). Another planned attack (a melee swing, a spell) leaves the Bonus Action free.
+function Skynet_XbowKeepBonusWhy(caster, buff, planned)
+  if Skynet_SpellCostKind(buff, caster) ~= "bonus" then return nil end
+  if not Skynet_XbowHas(caster, Skynet_XbowUnloaded) or Skynet_XbowHas(caster, Skynet_XbowLoaded) then return nil end
+  if not Skynet_XbowHas(caster, "apcs_HAS_ARROWS") then return nil end   -- nothing to shoot: the Bonus Action is free
+  if planned and planned ~= "" then
+    if Skynet_IsXbowShot(planned) then
+      return "the unloaded crossbow needs the Bonus Action to fire " .. tostring(planned) .. " (apcs_RestSystem)"
+    end
+    local pc = ClassifySpell(planned)
+    if not (pc and pc.mobility > 0) then return nil end
+  end
+  return "no attack reaches yet; the unloaded crossbow needs the Bonus Action to fire (apcs_RestSystem)"
+end
+
 -- ==================== PASS #63: TAKE THE TURN BACK WHEN A RESTRICTION ENDS AS THE TURN STARTS ====================
 -- Reported live (Minthara): her turn was logged "BASE GAME CONTROL (incapacitated)" because the bear's Goading Roar
 -- (TAUNTED) was still on her when TurnStarted fired — but TAUNTED wore off a moment later, right at the start of that
@@ -8223,12 +12017,357 @@ function Skynet_ShouldTakeBackTurn(uuid)
   return true, rec.reason
 end
 
+-- PASS #84: rope tie-ups with Gray's Bondage (the user's edit), Dr. Kekyll's Grappling Framework and the Rest System
+-- (user request, 2026-12-03). Three ways for an enemy with rope to tie up a party member:
+--   * "gray"    GBA_Target_Random - Restrain Target, granted while any rope is carried (Action, 1.5 m, humanoid,
+--               not downed): DC 10 Dexterity save, at disadvantage when the roper is Small/Tiny. Not set up by a
+--               grapple, the victim gets a free attack first. Gray's Bondage spends one rope on the cast. The
+--               rope item itself is Mazzle's climb use, so this is no longer an item action.
+--   * "grapple" Target_Grapple (Action; Gray's Bondage gives it to enemies carrying rope when Grappling Framework is
+--               loaded): an Athletics contest, then Gray's Bondage itself casts GBA_Target_Random_Grappled(_Small)
+--               with the roper's BONUS action 1.5 s after GRAPPLED lands - DC 10 (DC 16 for a Small roper), save at
+--               disadvantage, no free attack. Skynet keeps the bonus action free, holds the turn open for that
+--               follow-up, and the roper stays put (moving off would break the grapple).
+--   * "apcs"    Target_apcs_Rope_TieUp (Rest System; Action; prone / asleep / unconscious / downed target): DC 20
+--               Strength save (unconscious and downed fail it).
+-- Skynet picks whichever has the best chance (the free attack costs "gray" 0.15), for the best target, scored by that
+-- chance x (1 + how hurt the target is).
+-- User decisions (2026-12-03): never a party member already tied (Rest System or Gray's Bondage) or reserved by the
+-- bandit script; badly hurt party members first; only when the roper's side has 3+ conscious fighters (the roper
+-- included) within 9 m of the target - a lone goblin never tries; a Small/Tiny ally near the target makes an attempt
+-- more likely but is not required; the Rest System's bandit captors / ambushers keep their scripted tie-ups (Skynet
+-- plans none for them); the roper may walk up within its move (the real route, no hazards, never out of another
+-- foe's reach - pass #81). Tie-up spells (and Target_Grapple for anyone carrying Gray's rope) are cast only by this
+-- planner: the chokepoints refuse them otherwise, and they are kept out of the normal spell list.
+SkynetTie = {
+  -- Same ropes Gray's Bondage treats as "carrying rope": the common coil, Mazzle's lengths, and the
+  -- magic ropes. Not the cheat rope. Any one of them grants Restrain Target.
+  ROPE_TEMPLATES = {
+    "63400c5f-cc10-4009-8d8f-b01dbb47060a",
+    "df2f61bb-be7c-48d0-a9fd-1bfe8d5be73a",
+    "17c32907-9cfd-446a-a7f2-0304866a13ae",
+    "d66dad46-8577-4adc-b98d-210ee56683c0",
+    "a3dfc2b6-214c-4c1f-8390-7c758c7cc289",
+    "31aa6c3a-045d-4c13-ab37-8a66340c3ce2",
+    "69274cc8-bcbc-4357-a237-42b95a70679b",
+  },
+  GRAY_TIE = "GBA_Target_Random",
+  APCS_TIE = "Target_apcs_Rope_TieUp",
+  GRAPPLE = "Target_Grapple",
+  GRAPPLING_FRAMEWORK = "239127c3-1efe-493d-85d3-8518c8d8819b",
+  HUMANOID_TAG = "HUMANOID_7fbed0d4-cabc-4a9d-804e-12ca6088a0a8",
+  TIED_STATUSES = { "apcs_ROPE_TIED_UP", "GBA_Struggling", "GBA_Restrained_Technical", "GBA_Frogtie", "GBA_Hogtie",
+                    "GBA_Kneeling", "GBA_Sidetie", "GBA_Sidetie_Vanilla" },
+  SCRIPTED_ROPER_STATUSES = { "apcs_AMBUSH_BANDIT_DEFEAT_CAPTOR", "apcs_BANDIT_AMBUSHER" },
+  RESERVED_STATUS = "apcs_BANDIT_TIE_TARGET_RESERVED",
+  CROWD_RADIUS = 9, MIN_CROWD = 3, MIN_P = 0.3, REACH = 2.0, FREE_ATTACK_COST = 0.15,
+  HOLD_AFTER_GRAPPLE_MS = 5000, HOLD_AFTER_GRAPPLED_MS = 3500,
+  casting = false,      -- true only while the planner itself casts (the chokepoints let tie-ups through)
+  stay = {},            -- [guid] = true: the roper stays by its captive for the rest of this turn
+  holdUntil = {},       -- [guid] = ms: SkynetFC does not end / hand back the turn before this
+  grappling = {},       -- [guid] = victim guid: a planned grapple waiting for Gray's Bondage's bonus tie-up
+}
+
+function SkynetTie.key(x)
+  local s = tostring(x or "")
+  return s:match("(%x+%-%x+%-%x+%-%x+%-%x+)$") or s
+end
+
+function SkynetTie.osi1(name, ...)
+  local f = Osi and Osi[name]
+  if f == nil then return false end
+  local ok, r = pcall(f, ...)
+  return ok and (r == 1 or r == true)
+end
+
+function SkynetTie.hasStatus(c, st) return SkynetTie.osi1("HasActiveStatus", c, st) end
+
+function SkynetTie.hasGrayRope(c)
+  for _, template in ipairs(SkynetTie.ROPE_TEMPLATES) do
+    local ok, n = pcall(function() return Osi.TemplateIsInInventory(template, c) end)
+    if ok and type(n) == "number" and n > 0 then return true end
+  end
+  return false
+end
+
+function SkynetTie.grayLoaded()
+  local ok, st = pcall(function() return Ext.Stats.Get(SkynetTie.GRAY_TIE) end)
+  return ok and st ~= nil
+end
+
+function SkynetTie.grappleReady(c)
+  if not SkynetTie.osi1("HasSpell", c, SkynetTie.GRAPPLE) then return false end
+  local ok, loaded = pcall(function() return Ext.Mod.IsModLoaded(SkynetTie.GRAPPLING_FRAMEWORK) end)
+  return ok and loaded == true
+end
+
+function SkynetTie.size(c)
+  local ok, s = pcall(function() return Ext.Entity.Get(c).ObjectSize.Size end)
+  return (ok and tonumber(s)) or 2
+end
+
+function SkynetTie.isSmall(c) return SkynetTie.size(c) < 2 end
+
+function SkynetTie.tied(t)
+  for _, st in ipairs(SkynetTie.TIED_STATUSES) do
+    if SkynetTie.hasStatus(t, st) then return st end
+  end
+  return nil
+end
+
+function SkynetTie.scriptedRoper(c)
+  for _, st in ipairs(SkynetTie.SCRIPTED_ROPER_STATUSES) do
+    if SkynetTie.hasStatus(c, st) then return st end
+  end
+  return nil
+end
+
+function SkynetTie.mod(score) return math.floor(((tonumber(score) or 10) - 10) / 2) end
+
+function SkynetTie.ability(c, name)
+  local ok, v = pcall(function() return Osi.GetAbility(c, name) end)
+  return (ok and tonumber(v)) or 10
+end
+
+function SkynetTie.skill(c, name, ability)
+  local ok, v = pcall(function() return Osi.HasSkill(c, name) end)
+  if ok and type(v) == "number" then return v end
+  return SkynetTie.mod(SkynetTie.ability(c, ability))
+end
+
+-- chance the target FAILS a save: d20 + saveMod < dc (twice, worse roll, at disadvantage)
+function SkynetTie.pFail(dc, saveMod, disadvantage)
+  local p = math.max(0.05, math.min(0.95, (dc - 1 - saveMod) / 20))
+  if disadvantage then p = 1 - (1 - p) * (1 - p) end
+  return p
+end
+
+-- chance d20 + a >= d20 + b (Grappling Framework's contest: grappler Athletics vs the target's best of
+-- Athletics / Acrobatics)
+function SkynetTie.pContest(a, b)
+  local wins = 0
+  for x = 1, 20 do for y = 1, 20 do if x + a >= y + b then wins = wins + 1 end end end
+  return wins / 400
+end
+
+-- The roper's side near the target: conscious, in this fight, hostile to the target, within CROWD_RADIUS.
+function SkynetTie.crowd(roper, target)
+  local n, small, seen = 0, false, {}
+  local list = { roper }
+  local okC, members = pcall(Skynet_GetKnownCombatants, roper)
+  if okC and type(members) == "table" then for _, m in ipairs(members) do list[#list + 1] = m end end
+  for _, m in ipairs(list) do
+    local k = SkynetTie.key(m)
+    if k ~= "" and not seen[k] then
+      seen[k] = true
+      local mine = k == SkynetTie.key(roper) or (SkynetTie.osi1("IsEnemy", m, target) and not SkynetTie.osi1("IsPartyMember", m, 1))
+      if mine and not SkynetTie.osi1("IsDead", m) and not SkynetTie.hasStatus(m, "DOWNED") and not SkynetTie.hasStatus(m, "KNOCKED_OUT") then
+        local okD, d = pcall(function() return Osi.GetDistanceTo(m, target) end)
+        if okD and type(d) == "number" and d <= SkynetTie.CROWD_RADIUS then
+          n = n + 1
+          if SkynetTie.isSmall(m) then small = true end
+        end
+      end
+    end
+  end
+  return n, small
+end
+
+-- The three ways to tie this target up, each with its chance and an effective score.
+function SkynetTie.options(roper, target, bonusLeft)
+  local out = {}
+  local downed = SkynetTie.hasStatus(target, "DOWNED")
+  local unconscious = SkynetTie.osi1("HasActiveStatusWithGroup", target, "SG_Unconscious")
+  if Mods and Mods.apcs_RestSystem and SkynetTie.osi1("HasSpell", roper, SkynetTie.APCS_TIE) and Skynet_RopeTieUpTargetOk(target) then
+    local p = (downed or unconscious) and 0.95 or SkynetTie.pFail(20, SkynetTie.mod(SkynetTie.ability(target, "Strength")), false)
+    out[#out + 1] = { kind = "apcs", spell = SkynetTie.APCS_TIE, p = p, eff = p, cost = "action" }
+  end
+  local humanoid = SkynetTie.osi1("IsTagged", target, SkynetTie.HUMANOID_TAG)
+  local grayRope = SkynetTie.grayLoaded() and SkynetTie.hasGrayRope(roper)
+  if grayRope and humanoid and not downed then
+    local dexMod = SkynetTie.mod(SkynetTie.ability(target, "Dexterity"))
+    local small = SkynetTie.isSmall(roper)
+    local p = SkynetTie.pFail(10, dexMod, small)
+    local bridge = Mods and Mods.apcs_RestSystem and Mods.apcs_RestSystem.APCSGrapplingBridge   -- the Rest System's
+    local okH, held = false, false                                                              -- published helper
+    if bridge and bridge.IsGrapplingTarget then okH, held = pcall(bridge.IsGrapplingTarget, roper, target) end
+    held = okH and held == true
+    local freeAttack = not held and not (SkynetReact and SkynetReact.ready and not SkynetReact.ready(target))
+    out[#out + 1] = { kind = "gray", spell = SkynetTie.GRAY_TIE, p = p, eff = p - (freeAttack and SkynetTie.FREE_ATTACK_COST or 0),
+                      cost = "action", freeAttack = freeAttack }
+    if bonusLeft and not held and not unconscious and SkynetTie.grappleReady(roper)
+       and not SkynetTie.osi1("HasActiveStatus", target, "GRAPPLED") and SkynetTie.size(target) <= SkynetTie.size(roper) + 1 then
+      local pG = SkynetTie.pContest(SkynetTie.skill(roper, "Athletics", "Strength"),
+        math.max(SkynetTie.skill(target, "Athletics", "Strength"), SkynetTie.skill(target, "Acrobatics", "Dexterity")))
+      local pT = SkynetTie.pFail(small and 16 or 10, dexMod, true)
+      out[#out + 1] = { kind = "grapple", spell = SkynetTie.GRAPPLE, p = pG * pT, eff = pG * pT + 0.05, cost = "action",
+                        reserveBonus = true, pGrapple = pG, pTie = pT }
+    end
+  end
+  table.sort(out, function(a, b) return a.eff > b.eff end)
+  return out
+end
+
+function SkynetTie.describe(opts)
+  local parts = {}
+  for _, o in ipairs(opts) do
+    parts[#parts + 1] = string.format("%s %d%%%s", o.kind, math.floor(o.p * 100 + 0.5),
+      o.kind == "grapple" and string.format(" (grapple %d%% x tie %d%%)", math.floor(o.pGrapple * 100 + 0.5), math.floor(o.pTie * 100 + 0.5))
+      or (o.freeAttack and " (victim gets a free attack)" or ""))
+  end
+  return table.concat(parts, ", ")
+end
+
+-- Plans and casts a tie-up for this turn. remainingAction / remainingBonusAction: the turn's ledger (nil = full).
+-- Returns true, cost, extraCost ("bonus" when a grapple keeps the bonus action for Gray's Bondage's tie-up).
+function Skynet_PlanTieUp(enemyId, players, remainingAction, remainingBonusAction)
+  local roper = resolveUuid(enemyId)
+  if roper == "" or IsActualAlly(roper) then return false end
+  if remainingAction ~= nil and remainingAction <= 0 then return false end
+  local grayRope = SkynetTie.grayLoaded() and SkynetTie.hasGrayRope(roper)
+  local apcsTie = Mods and Mods.apcs_RestSystem and SkynetTie.osi1("HasSpell", roper, SkynetTie.APCS_TIE)
+  if not grayRope and not apcsTie then return false end   -- no rope
+  local scripted = SkynetTie.scriptedRoper(roper)
+  if scripted then
+    log("  TIE-UP: " .. roper:sub(1,30) .. " is a Rest System bandit / ambusher (" .. scripted .. ") — its tie-ups are the Rest System's")
+    return false
+  end
+  local bonusLeft = remainingBonusAction == nil or remainingBonusAction > 0
+  local okT, targets = pcall(GetPlayerTargets)
+  if not okT or type(targets) ~= "table" then return false end
+  local okM, moveMax = pcall(GetCreatureMovementSpeed, roper)
+  moveMax = (okM and tonumber(moveMax)) or 9
+  local provokers = {}
+  if players and #players > 0 then
+    local okP, pr = pcall(Skynet_RetreatProvokers, roper, players)
+    if okP and type(pr) == "table" then provokers = pr end
+  end
+
+  local best = nil
+  for _, cand in ipairs(targets) do
+    local t = safeStr(cand)
+    local why = nil
+    if not SkynetTie.osi1("IsPartyMember", t, 1) then why = "not a party member"
+    elseif SkynetTie.osi1("IsDead", t) then why = "dead"
+    elseif SkynetTie.tied(t) then why = "already tied up (" .. SkynetTie.tied(t) .. ")"
+    elseif SkynetTie.hasStatus(t, SkynetTie.RESERVED_STATUS) then why = "reserved by the bandits' own tie-up"
+    elseif Skynet_IsTargetUndetected(t) then why = "hidden"
+    elseif not IsValidTarget(roper, t) then why = "not a valid target"
+    end
+    local d = nil
+    if not why then
+      local okD, dist = pcall(function() return Osi.GetDistanceTo(roper, t) end)
+      d = okD and tonumber(dist) or nil
+      if not d then why = "no distance"
+      elseif d > SkynetTie.REACH then
+        if d - 1.2 > moveMax then why = string.format("%.1f m away, beyond its move", d)
+        else
+          for _, th in ipairs(provokers) do
+            if SkynetTie.key(th.id) ~= SkynetTie.key(t) then why = "walking there would leave another foe's reach" break end
+          end
+        end
+      end
+    end
+    local n, small = 0, false
+    if not why then
+      n, small = SkynetTie.crowd(roper, t)
+      if n < SkynetTie.MIN_CROWD then why = "only " .. n .. " of its side within " .. SkynetTie.CROWD_RADIUS .. " m (needs " .. SkynetTie.MIN_CROWD .. ")" end
+    end
+    local opts = (not why) and SkynetTie.options(roper, t, bonusLeft) or {}
+    if not why and (#opts == 0 or opts[1].eff < SkynetTie.MIN_P) then
+      why = #opts == 0 and "no way to tie this one up" or ("best chance too low: " .. SkynetTie.describe(opts))
+    end
+    if why then
+      log("  TIE-UP: skip " .. t:sub(1,30) .. " — " .. why)
+    else
+      local hpOk, hp = pcall(Skynet_HpPct, t)
+      local hurt = 1 - math.max(0, math.min(100, (hpOk and tonumber(hp)) or 100)) / 100
+      local score = opts[1].eff * (1 + hurt) + (small and 0.1 or 0) - (d > SkynetTie.REACH and 0.05 or 0)
+      if not best or score > best.score then
+        best = { target = t, opt = opts[1], opts = opts, score = score, hurt = hurt, n = n, small = small, d = d }
+      end
+    end
+  end
+  if not best then return false end
+
+  local helpless = best.opt.kind == "apcs"
+  local chance = 30 + math.min(30, 10 * (best.n - SkynetTie.MIN_CROWD)) + (best.small and 20 or 0) + math.floor(best.hurt * 30) + (helpless and 20 or 0)
+  chance = math.min(90, chance)
+  local roll = math.random(100)
+  log(string.format("  TIE-UP PLAN: %s -> %s (HP %d%%, %d of its side within %d m%s, %.1f m away): %s — roll %d vs %d%%",
+    roper:sub(1,30), best.target:sub(1,30), math.floor((1 - best.hurt) * 100 + 0.5), best.n, SkynetTie.CROWD_RADIUS,
+    best.small and ", a small ally near" or "", best.d, SkynetTie.describe(best.opts), roll, chance))
+  if roll > chance then
+    log("  TIE-UP: not this turn")
+    return false
+  end
+
+  if best.d > SkynetTie.REACH then
+    local okA, ex, ey, ez = pcall(function() return Osi.GetPosition(roper) end)
+    local okB, tx, ty, tz = pcall(function() return Osi.GetPosition(best.target) end)
+    if not (okA and okB and type(ex) == "number" and type(tx) == "number") then return false end
+    if Skynet_PathHasHazards(ex, ey, ez, tx, ty, tz) then
+      log("  TIE-UP: hazards on the way to " .. best.target:sub(1,30) .. " — no walk, no tie-up")
+      return false
+    end
+    log(string.format("  TIE-UP: walks %.1f m to %s first", best.d - 1.2, best.target:sub(1,30)))
+    Skynet_MoveTowardPosition(roper, best.target, best.d - 1.2)
+  end
+
+  local k = SkynetTie.key(roper)
+  local spell = best.opt.spell
+  if spell == SkynetTie.GRAY_TIE and not SkynetTie.osi1("HasSpell", roper, spell) then
+    pcall(Osi.AddSpell, roper, spell, 0, 0)
+  end
+  SkynetTie.casting = true
+  local okCast, cast = pcall(Skynet_UseSpellOnTarget, roper, best.target, spell)
+  SkynetTie.casting = false
+  if not (okCast and cast) then
+    log("  TIE-UP: the cast did not go out (" .. tostring(spell) .. ")")
+    return false
+  end
+  -- Gray's Bondage spends one rope when Restrain Target is cast, whichever coil it was.
+  SkynetTie.stay[k] = true
+  if best.opt.kind == "grapple" then
+    SkynetTie.grappling[k] = SkynetTie.key(best.target)
+    SkynetTie.holdUntil[k] = SkynetFC.nowMs() + SkynetTie.HOLD_AFTER_GRAPPLE_MS
+  end
+  log("  TIE-UP: " .. roper:sub(1,30) .. " uses " .. spell .. " on " .. best.target:sub(1,30) ..
+    (best.opt.kind == "grapple" and " — keeps its bonus action for Gray's Bondage's tie-up once the grapple holds" or ""))
+  return true, best.opt.cost, best.opt.reserveBonus and "bonus" or nil
+end
+
+-- StatusApplied GRAPPLED: a planned grapple held -> keep the turn open for Gray's Bondage's bonus-action tie-up.
+function SkynetTie.onGrappled(victim, grappler)
+  local k = SkynetTie.key(grappler)
+  if k == "" or SkynetTie.grappling[k] ~= SkynetTie.key(victim) then return end
+  SkynetTie.holdUntil[k] = SkynetFC.nowMs() + SkynetTie.HOLD_AFTER_GRAPPLED_MS
+  log("  TIE-UP: the grapple holds — waiting for Gray's Bondage's bonus-action tie-up on " .. tostring(victim):sub(1,30))
+end
+
+function SkynetTie.turnEnded(c)
+  local k = SkynetTie.key(c)
+  SkynetTie.stay[k], SkynetTie.holdUntil[k], SkynetTie.grappling[k] = nil, nil, nil
+end
+
+-- SkynetFC.watchTurn: true while the turn must stay open.
+function Skynet_TieHold(enemyId, nowMs)
+  local u = SkynetTie.holdUntil[SkynetTie.key(enemyId)]
+  return u ~= nil and nowMs < u
+end
+
+-- Skynet_MoveToPosition / Skynet_PostAttackEscape: the roper stays by its captive this turn.
+function Skynet_TieStays(enemyId)
+  return SkynetTie.stay[SkynetTie.key(enemyId)] == true and not SkynetTie.casting
+end
+
 local function Skynet_AITurn(enemyId, isAlly)
   if not enemyId or enemyId == "" then return end
   if actedThisTurn[enemyId] then return end
   if SkynetGates then SkynetGates.beginTurn(enemyId) end  -- a new plan: forget what earlier plans queued
   Skynet_NoAttackHandOff[resolveUuid(enemyId)] = nil   -- PASS #60
   SkynetMove.beginTurn(enemyId)                         -- PASS #64: this turn's movement ledger
+  SkynetReach.foes[resolveUuid(enemyId)] = nil          -- PASS #102: set below once this turn's foes are known
   Skynet_XbowBeginTurn(enemyId)                         -- PASS #65: crossbow bonus-action bookkeeping
   Skynet_TurnQueued[resolveUuid(enemyId)] = nil
 
@@ -8321,17 +12460,17 @@ local function Skynet_AITurn(enemyId, isAlly)
     if attackSpell then
       local bt = PickBestTarget(enemyId, attackSpell, players, summonPairs)
       if bt then
-        log("  EXTRA ATTACK: " .. attackSpell .. " -> " .. bt:sub(1,30))
         Skynet_StepBackIfInvisible(enemyId, players, attackSpell)
-        local castOk, castWhy = Skynet_UseSpellOnTarget(enemyId, bt, attackSpell)
         -- PASS #65: a refused cast (e.g. an unloaded crossbow with no Bonus Action left) is not an attack made.
-        if castOk == false and castWhy == "crossbow_needs_bonus" then return false end
+        -- PASS #94: nor is any other refused cast (it was spent anyway); the next best choice is tried instead.
+        local cast = Skynet_CastBestAttack(enemyId, players, summonPairs, attackSpell, remainingAction, "EXTRA ATTACK")
+        if not cast then return false end
         deductAction("action")
         return true
       end
     end
     Skynet_StepBackIfInvisible(enemyId, players, Skynet.ChooseBestAction(enemyId))
-    local ok = Skynet_ExecuteDirect(enemyId, players, summonPairs)
+    local ok = Skynet_ExecuteDirect(enemyId, players, summonPairs, remainingAction)   -- PASS #94: actionLeft
     if ok then
       deductAction("action")
       return true
@@ -8741,6 +12880,15 @@ local function Skynet_AITurn(enemyId, isAlly)
   local aliveTargets, downedTargets
   if isAlly then
     local enemyList = GetEnemyTargets(enemyId)
+    -- PASS #68: GetEnemyTargets found nobody for the Grove raid's allies (Wyll, the Tiefling leader) with goblins in
+    -- the same fight; for a character whose whole turn Skynet keeps, scan the fight's members directly.
+    if #enemyList == 0 and Skynet_KeepsWholeTurn(enemyId) then
+      local okH, found = pcall(Skynet_HostilesInFight, enemyId)
+      if okH and type(found) == "table" and #found > 0 then
+        enemyList = found
+        log("  KEEP TURN: no enemies known for " .. enemyId:sub(1,40) .. " — found " .. #found .. " hostile(s) by scanning the fight's members")
+      end
+    end
     aliveTargets = enemyList
     downedTargets = {}
   elseif CachedPlayerTargets then
@@ -8878,6 +13026,9 @@ local function Skynet_AITurn(enemyId, isAlly)
     end
   end
 
+  -- PASS #98: Commander Zhalk: which party members he may fight this turn (within 3 m)
+  if not isAlly and SkynetLeash and SkynetLeash.of(enemyId) then pcall(SkynetLeash.turnLog, enemyId, aliveTargets, downedTargets) end
+
   if #aliveTargets == 0 and #downedTargets == 0 then
     -- PASS #27: this was previously a silent, unlogged return — the ONLY early-exit in this
     -- whole function with no log() call at all, which is exactly why an ally finding zero
@@ -8885,6 +13036,16 @@ local function Skynet_AITurn(enemyId, isAlly)
     -- log rather than a diagnosable message. Every other early-exit in this function already
     -- explains itself; this one now does too.
     log("  NO TARGETS FOUND — " .. (isAlly and "ally found no recognized enemies to fight" or "enemy found no players/downed targets") .. " for " .. enemyId:sub(1,40))
+    return
+  end
+
+  -- PASS #109: only hidden party members left (and nobody else in view who can fight) -> the base game AI searches.
+  -- Before, a Minor Illusion cat or a downed friend in view was enough for Skynet to play the turn on those instead.
+  local hiddenLeft = not isAlly and Skynet_OnlyHiddenLeft and Skynet_OnlyHiddenLeft(aliveTargets)
+  if hiddenLeft then
+    log("  ONLY HIDDEN LEFT: " .. hiddenLeft .. " party member(s) still standing, none in view — the base game AI searches this turn")
+    WaitingForTarget[enemyId] = true
+    actedThisTurn[enemyId] = true
     return
   end
 
@@ -8967,9 +13128,17 @@ local function Skynet_AITurn(enemyId, isAlly)
     summonPairs = FindPlayerSummonPairs(aliveTargets, downedTargets)
   end
 
+  SkynetReach.foes[resolveUuid(enemyId)] = players   -- PASS #102: a walk up to a foe never leaves another's reach (#81)
   local bestSpell = Skynet.ChooseBestAction(enemyId)
   if not bestSpell then
     log("  NO SPELL SELECTED — releasing to base AI for " .. enemyId:sub(1,40))
+    -- PASS #92: nothing to attack with: heal or buff an ally first; Skynet then waits for that cast and the base game
+    -- AI gets the rest of the turn (not the action the support cast used)
+    local okSup, supA, supB = pcall(Skynet_PlanSupportTurn, enemyId, "noattack", remainingAction, remainingBonusAction)
+    if okSup and ((supA or 0) + (supB or 0)) > 0 then
+      Skynet_MarkNoAttack(enemyId, "no spell selected (an ally was healed/buffed instead)")
+      Skynet_FinishPlannedTurn(enemyId, remainingAction - supA, remainingBonusAction - supB, peakRealAction, peakRealBonus)
+    end
     actedThisTurn[enemyId] = true
     return
   end
@@ -9012,7 +13181,16 @@ local function Skynet_AITurn(enemyId, isAlly)
     -- A self-buff just cast here (e.g. an Enrage-style shout granting an extra attack) may
     -- have changed real action-resource state — pick that up now so the rest of this turn
     -- already knows about it, rather than only catching it in the end-of-turn mop-up.
+    local actionBeforeSync = remainingAction   -- PASS #88
     syncActionResources()
+    -- PASS #88 (reported live: Wyll cast Heroic Action Surge, then one Eldritch Blast, "action=0.0" — the surge's
+    -- extra action was never used): the surge is only queued here, so the engine can't show its action yet. Count it.
+    if remainingAction <= actionBeforeSync and (LOSCache["__castThisTurn__Shout_HeroicActionSurge"]
+       or LOSCache["__castThisTurn__Shout_ActionSurge"]) then
+      remainingAction = remainingAction + 1
+      peakRealAction = peakRealAction + 1   -- so the engine's own +1, once it shows, is not counted twice
+      log("  RESOURCES: Action Surge queued — +1 action (action=" .. remainingAction .. ")")
+    end
     -- PASS #25: `bestSpell` above was computed BEFORE Self-Prepare ran, so if Self-Prepare
     -- just cast that exact same spell as a self-buff (a real bug: Minthara, Full-Illithid,
     -- auto-casting the at-will "Mind Sanctuary" power once here and then AGAIN as the turn's
@@ -9024,8 +13202,43 @@ local function Skynet_AITurn(enemyId, isAlly)
     bestSpell = Skynet.ChooseBestAction(enemyId)
     if not bestSpell then
       log("  NO SPELL SELECTED after self-prepare — releasing to base AI for " .. enemyId:sub(1,40))
+      -- PASS #92: heal or buff an ally first (see above); self-prepare already queued something, so Skynet waits for
+      -- the queue either way
+      local okSup, supA, supB = pcall(Skynet_PlanSupportTurn, enemyId, "noattack", remainingAction, remainingBonusAction)
+      if okSup then
+        Skynet_MarkNoAttack(enemyId, "no spell selected after self-prepare")
+        Skynet_FinishPlannedTurn(enemyId, remainingAction - (supA or 0), remainingBonusAction - (supB or 0),
+          peakRealAction, peakRealBonus)
+      end
       actedThisTurn[enemyId] = true
       return
+    end
+  end
+
+  -- PASS #97: a melee fighter about to walk up to a foe that stands in a hazard (fire, acid, webs...): another foe
+  -- on safe ground within its move, or walk in when it's worth it, or hold back (see SkynetHazard). Skynet only gets
+  -- here walking when no ranged attack reaches (that one would have been the choice).
+  do
+    local bp97 = GetSpellProperties(bestSpell, enemyId)
+    if Skynet_MobilityPattern(bestSpell) or (bp97 and bp97.isMelee) then
+      local okHz, hz = pcall(Skynet_HazardPlanWalk, enemyId, players, bestSpell)
+      if not okHz then log("  HAZARD: check failed: " .. tostring(hz)) end
+      if okHz and hz and hz.hold then
+        if hz.stance and remainingAction > 0 and Skynet_ExecuteUseSpell(enemyId, hz.stance, nil) then
+          deductAction(Skynet_SpellCostKind(hz.stance, enemyId) == "bonus" and "bonus" or "action")
+          log("  HAZARD HOLD: readies " .. hz.stance .. " — waits for a foe to come to it")
+        end
+        local okSup, supA, supB = pcall(Skynet_PlanSupportTurn, enemyId, "noattack", remainingAction, remainingBonusAction)
+        if okSup then
+          for _ = 1, supA or 0 do deductAction("action") end
+          for _ = 1, supB or 0 do deductAction("bonus") end
+        end
+        Skynet_HazardHoldTurn[resolveUuid(enemyId)] = "was held back from a hazard this turn"
+        log("  HAZARD HOLD: no walk into it — Skynet ends the turn itself (the base game AI would walk straight in)")
+        Skynet_FinishPlannedTurn(enemyId, remainingAction, remainingBonusAction, peakRealAction, peakRealBonus)
+        actedThisTurn[enemyId] = true
+        return
+      end
     end
   end
 
@@ -9065,6 +13278,26 @@ local function Skynet_AITurn(enemyId, isAlly)
           log("  PHASE 1: Dash replaced with " .. bestSpell .. " (teleport reaches target)")
         end
       end
+    end
+
+    -- PASS #96 (Grove raid 2026-12-05: Zevlor up on a ledge, the goblins 17-35 m below): Dash only adds walking, and
+    -- the game had no walking route to any foe - Skynet cast it anyway, the walk then failed (NO PATH ... STUCK) and
+    -- the action was gone. Dash/Sprint is now cast only when a route exists; otherwise this is a turn with no attack
+    -- (#92): heal or buff an ally, then the base game AI plays the rest.
+    if Skynet_IsRunSpell(bestSpell) and Skynet_GroundRouteToFoe(enemyId, players) == false then
+      log("  DASH SKIPPED: " .. bestSpell .. " — no walking route to any foe, so running further reaches nobody")
+      local okSup, supA, supB = pcall(Skynet_PlanSupportTurn, enemyId, "noattack", remainingAction, remainingBonusAction)
+      supA, supB = (okSup and supA) or 0, (okSup and supB) or 0
+      local queued = prepared or (supA + supB) > 0 or Skynet_TurnQueued[resolveUuid(enemyId)]
+                     or (peakRealAction - remainingAction) > 0 or (peakRealBonus - remainingBonusAction) > 0
+      if queued then
+        Skynet_MarkNoAttack(enemyId, "Dash would reach nobody (no walking route)")
+        Skynet_FinishPlannedTurn(enemyId, remainingAction - supA, remainingBonusAction - supB, peakRealAction, peakRealBonus)
+      else
+        log("  NO ATTACK: nothing queued this turn — the base game AI plays the whole turn")
+      end
+      actedThisTurn[enemyId] = true
+      return
     end
 
     -- Check if movement is restricted by status (webbed, restrained, etc.)
@@ -9108,7 +13341,7 @@ local function Skynet_AITurn(enemyId, isAlly)
     -- position-targeted) is unaffected and still gets the free walk first, since that's
     -- the case pass #19 confirmed working correctly. See Maintenance history pass #33.
     if not Skynet_NeedsPositionTarget(bestSpell) then
-    local nearestTarget, nearestDist = Skynet_FindNearestPlayer(enemyId, players)
+    local nearestTarget, nearestDist = Skynet_WalkTarget(enemyId, players)   -- PASS #97: the hazard planner's pick, else the nearest
     -- PASS #53: last-line defense, per the user's explicit request this session — the instant
     -- Skynet would move an enemy toward a resolved target, re-verify it isn't hidden/
     -- undetected and, if it is, abort this enemy's ENTIRE turn to the base/vanilla game AI
@@ -9162,7 +13395,7 @@ local function Skynet_AITurn(enemyId, isAlly)
     end
 
     -- STEP 2: Re-evaluate after walking — check if still need mobility
-    nearestTarget, nearestDist = Skynet_FindNearestPlayer(enemyId, players)
+    nearestTarget, nearestDist = Skynet_WalkTarget(enemyId, players)   -- PASS #97: the hazard planner's pick, else the nearest
 
     -- The free walk above may have already closed enough distance that a real attack is now
     -- possible on its own — re-run selection to check before spending the mobility spell
@@ -9178,9 +13411,14 @@ local function Skynet_AITurn(enemyId, isAlly)
 
     if mobilityStillNeeded then
 
+    -- PASS #94 (Grove raid 2026-12-05: Zevlor, crossbow in hand, goblins 20-35 m away): when the position spell (a
+    -- Jump) could not be cast - "target too far" - the ground walk below was skipped too, as if the jump had moved
+    -- him; he never moved, nothing came in range and the base game AI then did nothing. Only a position spell that
+    -- really went out replaces the walk.
+    local positionCast = false
     -- Position-based spells need a target POSITION, not a target entity
     if Skynet_NeedsPositionTarget(bestSpell) then
-      local nearestTarget, nearestDist = Skynet_FindNearestPlayer(enemyId, players)
+      local nearestTarget, nearestDist = Skynet_WalkTarget(enemyId, players)   -- PASS #97: the hazard planner's pick, else the nearest
       if nearestTarget then
         local jOk, jx, jy, jz = pcall(function() return Osi.GetPosition(nearestTarget) end)
         if jOk and jx then
@@ -9201,11 +13439,11 @@ local function Skynet_AITurn(enemyId, isAlly)
               local ratio = (d - 3) / d
               local landX, landZ, landY = ex + dx * ratio, ez + dz * ratio, ey + (jy - ey) * ratio
               log(string.format("  POSITION SPELL toward %s: landing at (%.1f, %.1f, %.1f)", nearestTarget:sub(1,20), landX, landY, landZ))
-              Skynet_ExecuteActionOnPosition(enemyId, bestSpell, landX, landY, landZ)
+              positionCast = Skynet_ExecuteActionOnPosition(enemyId, bestSpell, landX, landY, landZ) and true or false   -- PASS #94
             else
               local ratio = math.min(1, 6 / d)
               local landX, landZ, landY = ex + dx * ratio, ez + dz * ratio, ey + (jy - ey) * ratio
-              Skynet_ExecuteActionOnPosition(enemyId, bestSpell, landX, landY, landZ)
+              positionCast = Skynet_ExecuteActionOnPosition(enemyId, bestSpell, landX, landY, landZ) and true or false   -- PASS #94
             end
           else
             log("  POSITION SPELL: cannot get enemy position, skipping (prevents self-cast)")
@@ -9233,7 +13471,7 @@ local function Skynet_AITurn(enemyId, isAlly)
       end
     end
 
-    local nearestTarget, nearestDist = Skynet_FindNearestPlayer(enemyId, players)
+    local nearestTarget, nearestDist = Skynet_WalkTarget(enemyId, players)   -- PASS #97: the hazard planner's pick, else the nearest
     if nearestTarget then
       -- Check if already in attack range — skip movement if so.
       -- PASS #30: this used to check nearestDist against GetSpellProperties(bestSpell)'s
@@ -9258,6 +13496,10 @@ local function Skynet_AITurn(enemyId, isAlly)
       local weaponInfoForRange = Skynet_GetCasterWeaponRangeInfo(enemyId)
       if weaponInfoForRange and weaponInfoForRange.rangeMeters and weaponInfoForRange.rangeMeters > 0 then
         attackRangeMeters = weaponInfoForRange.rangeMeters
+        -- PASS #102: a melee weapon reaches edge to edge
+        if weaponInfoForRange.isMelee and nearestTarget and Skynet_BodyRadius then
+          attackRangeMeters = attackRangeMeters + Skynet_BodyRadius(enemyId) + Skynet_BodyRadius(nearestTarget)
+        end
       elseif bestSpell then
         local bProps = GetSpellProperties(bestSpell)
         if bProps and bProps.rangeMeters and bProps.rangeMeters > 0 then
@@ -9270,7 +13512,10 @@ local function Skynet_AITurn(enemyId, isAlly)
       end
 
       -- Skip additional movement only if already in range or used a position-target spell (not Dash)
-      local usedPositionSpell = Skynet_NeedsPositionTarget(bestSpell)
+      local usedPositionSpell = Skynet_NeedsPositionTarget(bestSpell) and positionCast   -- PASS #94: only if it went out
+      if Skynet_NeedsPositionTarget(bestSpell) and not positionCast and not alreadyInAttackRange then
+        log("  WALK INSTEAD: " .. tostring(bestSpell) .. " was not cast — walking toward the target")
+      end
 
       if not alreadyInAttackRange and not usedPositionSpell then
         -- Determine desired distance. bestSpell here is the Phase 1 MOBILITY spell that was
@@ -9282,12 +13527,15 @@ local function Skynet_AITurn(enemyId, isAlly)
         -- charging in to melee instead of shooting from range. Fixed in pass #20 by checking
         -- the enemy's actual equipped weapon first, and only falling back to the old
         -- mobility-spell-based heuristic if that can't be determined.
-        local desiredDist = 2.5 -- default: melee range
+        -- PASS #102: melee walks end 1.5 m from the target (was 2.5 m: right at a weapon's edge-to-edge reach, often
+        -- just out of it); an archer stops inside its reach and inside TrueRange's no-disadvantage range, at most
+        -- 18 m * 0.75 away (a 121 m crossbow with no line to its target would otherwise not walk at all)
+        local desiredDist = 1.5 -- default: melee range
         local weaponInfo = Skynet_GetCasterWeaponRangeInfo(enemyId)
         if weaponInfo and weaponInfo.isRanged then
-          desiredDist = math.max(6, (weaponInfo.rangeMeters or 18) * 0.75)
+          desiredDist = math.max(6, math.min(weaponInfo.normal or weaponInfo.rangeMeters or 18, 18) * 0.75)
         elseif weaponInfo and weaponInfo.isMelee then
-          desiredDist = 2.5
+          desiredDist = 1.5
         elseif bestSpell then
           local bProps = GetSpellProperties(bestSpell, enemyId)
           if bProps then
@@ -9295,7 +13543,7 @@ local function Skynet_AITurn(enemyId, isAlly)
               -- Ranged character: stay at 70-80% of max range
               desiredDist = math.max(6, (bProps.rangeMeters or 18) * 0.75)
             elseif bProps.isMelee then
-              desiredDist = 2.5
+              desiredDist = 1.5   -- PASS #102
             end
           end
         end
@@ -9317,6 +13565,9 @@ local function Skynet_AITurn(enemyId, isAlly)
     if not canAct() then
       log("  PHASE 2: No actions remaining — turn ending")
       actedThisTurn[enemyId] = true
+      -- PASS #92: this exit skipped the #89 spend and SkynetFC's wait, so the base game AI was handed the turn with the
+      -- real actions the forced casts left unspent (a second turn). Finish it like any planned turn.
+      Skynet_FinishPlannedTurn(enemyId, remainingAction, remainingBonusAction, peakRealAction, peakRealBonus)
       if tStart then
         local tEnd = Ext.Utils.MonotonicTime()
         log("  PERF: Skynet_AITurn took " .. tostring(tEnd - tStart) .. "ms for " .. (enemyId:sub(1,30)))
@@ -9331,12 +13582,19 @@ local function Skynet_AITurn(enemyId, isAlly)
     if attackSpell then
       local bt = PickBestTarget(enemyId, attackSpell, players, summonPairs)
       if bt then
-        log("  PHASE 2 ATTACK: " .. attackSpell .. " -> " .. bt:sub(1,30))
         Skynet_StepBackIfInvisible(enemyId, players, attackSpell)
-        Skynet_UseSpellOnTarget(enemyId, bt, attackSpell)
-        deductAction("action")
-        local escapeCost = Skynet_PostAttackEscape(enemyId, players, remainingAction, remainingBonusAction)
-        if escapeCost then deductAction(escapeCost) end
+        -- PASS #94: the cast's answer was ignored and the action spent even when it was refused; now a refused cast
+        -- tries the next best choice, and only one that went out spends the action
+        local cast, castWhy, lastSpell = Skynet_CastBestAttack(enemyId, players, summonPairs, attackSpell, remainingAction, "PHASE 2 ATTACK")
+        if cast then
+          deductAction("action")
+          local escapeCost = Skynet_PostAttackEscape(enemyId, players, remainingAction, remainingBonusAction)
+          if escapeCost then deductAction(escapeCost) end
+        elseif castWhy == "no_target" then
+          Skynet_MarkNoAttack(enemyId, "no valid target for " .. tostring(lastSpell) .. " after moving")
+        elseif castWhy ~= "no_action" and castWhy ~= "stopped" then
+          Skynet_MarkNoAttack(enemyId, "every attack Skynet chose after moving was refused (last: " .. tostring(lastSpell) .. ")")
+        end
       else
         -- PASS #60: was Skynet_ExecuteDirect (re-choose, then "any spell that reaches") — now a hand-off.
         Skynet_MarkNoAttack(enemyId, "no valid target for " .. attackSpell .. " after moving")
@@ -9352,8 +13610,11 @@ local function Skynet_AITurn(enemyId, isAlly)
   elseif Skynet_RepositionForBetterSpell(enemyId, players) then
     log("  PHASE 1.5 (REPOSITION): moved closer, re-evaluating")
     local newBest = Skynet.ChooseBestAction(enemyId)
-    if newBest then
-      local acted = Skynet_ExecuteDirect(enemyId, players, summonPairs)
+    -- PASS #70: never queue an action attack with no action left (the game refuses it and the character just stands)
+    if newBest and remainingAction <= 0 and Skynet_SpellCostKind(newBest, enemyId) ~= "bonus" then
+      log("  NO ACTION LEFT: not queuing " .. newBest .. " — the action was already spent this turn")
+    elseif newBest then
+      local acted = Skynet_ExecuteDirect(enemyId, players, summonPairs, remainingAction)   -- PASS #94: actionLeft
       if acted then deductAction("action") end
     else
       Skynet_MarkNoAttack(enemyId, "nothing usable after repositioning")   -- PASS #60
@@ -9365,7 +13626,12 @@ local function Skynet_AITurn(enemyId, isAlly)
   else
     log("  PHASE 2 (ATTACK): " .. bestSpell)
     Skynet_StepBackIfInvisible(enemyId, players, bestSpell)
-    local acted = Skynet_ExecuteDirect(enemyId, players, summonPairs)
+    local acted = false
+    if remainingAction <= 0 and Skynet_SpellCostKind(bestSpell, enemyId) ~= "bonus" then   -- PASS #70
+      log("  NO ACTION LEFT: not queuing " .. bestSpell .. " — the action was already spent this turn")
+    else
+      acted = Skynet_ExecuteDirect(enemyId, players, summonPairs, remainingAction)   -- PASS #94: actionLeft
+    end
     if acted then deductAction("action") end
     local escapeCost2 = Skynet_PostAttackEscape(enemyId, players, remainingAction, remainingBonusAction)
     if escapeCost2 then deductAction(escapeCost2) end
@@ -9376,6 +13642,12 @@ local function Skynet_AITurn(enemyId, isAlly)
   -- fall through to the normal end, where SkynetFC waits for the queue and then hands the rest of the turn back.
   local noAttackKey = resolveUuid(enemyId)
   if Skynet_NoAttackHandOff[noAttackKey] then
+    -- PASS #92 (Grove raid: Zevlor, no attack in reach, handed his whole turn over): heal or buff an ally first
+    local okSup, supA, supB = pcall(Skynet_PlanSupportTurn, enemyId, "noattack", remainingAction, remainingBonusAction)
+    if okSup then
+      for _ = 1, supA or 0 do deductAction("action") end
+      for _ = 1, supB or 0 do deductAction("bonus") end
+    end
     local queued = Skynet_TurnQueued[noAttackKey] or (peakRealAction - remainingAction) > 0
                    or (peakRealBonus - remainingBonusAction) > 0
     if not queued then
@@ -9427,16 +13699,33 @@ local function Skynet_AITurn(enemyId, isAlly)
     if followUpOk and followUpCost then deductAction(followUpCost) end
   end
 
+  -- PASS #92: a spare bonus action after the attack: a bonus-action heal for a hurt ally (under 50% HP), or a
+  -- bonus-action buff on an ally next to a foe (Healing Word, Shield of Faith...). No-attack turns did this above.
+  if not Skynet_NoAttackHandOff[noAttackKey] and remainingBonusAction > 0 then
+    local okSup, _, supB = pcall(Skynet_PlanSupportTurn, enemyId, "bonus", 0, remainingBonusAction)
+    if okSup and (supB or 0) > 0 then deductAction("bonus") end
+  end
+
   -- PASS #62: an enemy whose leftovers Skynet keeps (the base game AI misused them earlier): Skynet spends a leftover
   -- bonus action on something useful itself; SkynetFC then ends the turn instead of handing it back.
-  if not Skynet_NoAttackHandOff[noAttackKey] and Skynet_KeepsLeftovers(enemyId) then
+  -- PASS #91: the same for a character that is raging and could rage again: Skynet uses the spare bonus action itself
+  -- if it has something useful, otherwise the bonus action is taken below, so the base game AI can't re-rage with it.
+  local rageGuard = Skynet_IsRaging(enemyId) and Skynet_RageSpellInBook(enemyId) or nil
+  if not Skynet_NoAttackHandOff[noAttackKey] and (Skynet_KeepsLeftovers(enemyId) or rageGuard) then
     syncActionResources()
     if remainingBonusAction > 0 and Skynet_SpendLeftoverBonus(enemyId, players, summonPairs) then
       deductAction("bonus")
     end
   end
+  if rageGuard and remainingBonusAction > 0 then
+    log("  RAGE GUARD: already raging and has " .. tostring(rageGuard) .. " — the unused bonus action is taken so the base game AI can't rage again")
+  end
 
   actedThisTurn[enemyId] = true
+  -- PASS #89: the forced casts left the engine's real actions unspent; spend what Skynet's ledger used, so the base
+  -- game AI (which acts despite the suppression archetype) only gets what is really left.
+  if SkynetSpent then SkynetSpent[resolveUuid(enemyId)] = nil end
+  if Skynet_SpendRealActionPoints then Skynet_SpendRealActionPoints(enemyId, remainingAction, rageGuard and 0 or remainingBonusAction) end
   -- Reaching here means Skynet planned and queued everything it wanted to (every early `return` above is a
   -- deliberate hand-off to the base game AI). Record what its ledger spent and left, so onTurnStarted can
   -- keep control, wait for the queue to drain and end the turn itself (see SkynetFC).
@@ -9900,24 +14189,33 @@ local function Skynet_RegisterAllOsirisListeners()
     -- avoiding). If the Grapple cast isn't attempted or fails, execution falls through to the
     -- normal tie-up selection below unchanged, so this is a pure addition with no regression
     -- when `preferGrappleSetup` is omitted/false. See Maintenance history pass #52.
+    -- PASS #80 (user rule, 2026-12-03): rewritten. The old body cast the size/grapple tie-up variants
+    -- (Target_apcs_Rope_TieUp_Small / _MediumLarge / _Grappled / _Grappled_BonusAction) at the nearest standing party
+    -- member, and could open with a Grapple as "setup". The Rest System retired the MediumLarge/Grappled spells, the
+    -- Small one is cast only by its own ambusher script, and the user's rule is now: an enemy's only rope spell is the
+    -- prone-only Target_apcs_Rope_TieUp, and only on a party member who meets its requirements (prone, asleep,
+    -- unconscious or downed, not already tied - Skynet_RopeTieUpTargetOk). Tie Up is a 1.5 m touch spell, so only a
+    -- target already within reach is tied (no walk is forced for it). grappledOnly / preferGrappleSetup are kept in
+    -- the signature for the existing callers but no longer change anything: grappling does not make a target
+    -- eligible. Returns (true, "action") when the cast went out.
     function Skynet_TryApcsRopeTieUp(enemyId, grappledOnly, remainingAction, remainingBonusAction, preferGrappleSetup)
         if not enemyId or enemyId == "" then return false, nil end
+        -- PASS #84: every tie-up goes through the planner now (this body is the fallback when it isn't loaded)
+        if Skynet_PlanTieUp then return Skynet_PlanTieUp(enemyId, nil, remainingAction, remainingBonusAction) end
         if Mods == nil or Mods.apcs_RestSystem == nil then return false, nil end
+        local spellId = "Target_apcs_Rope_TieUp"
+        local hasOk, has = pcall(function() return Osi.HasSpell(enemyId, spellId) end)
+        if not (hasOk and has == 1) then return false, nil end   -- not carrying rope
+        if remainingAction ~= nil and remainingAction <= 0 then return false, nil end
 
         local targetsOk, aliveTargets = pcall(function() return GetPlayerTargets() end)
         if not targetsOk or not aliveTargets or #aliveTargets == 0 then return false, nil end
 
         local bestTarget, bestDistance = nil, nil
         for _, candidate in ipairs(aliveTargets) do
-            local deadOk, isDead = pcall(function() return Osi.IsDead(candidate) end)
-            local tiedOk, isTied = pcall(function() return Osi.HasActiveStatus(candidate, "apcs_ROPE_TIED_UP") end)
-            -- PASS #55: this picked the nearest party member straight from the raw
-            -- GetPlayerTargets() list with no IsValidTarget gate at all — so a hidden or
-            -- invisible party member standing right next to a small enemy could be grappled
-            -- or tied up by a forced Osi.UseSpell. Now gated like every other target path.
-            if deadOk and isDead ~= 1 and not (tiedOk and isTied == 1) and IsValidTarget(enemyId, candidate) then
+            if Skynet_RopeTieUpTargetOk(candidate) and IsValidTarget(enemyId, candidate) then
                 local distOk, distance = pcall(function() return Osi.GetDistanceTo(enemyId, candidate) end)
-                if distOk and distance ~= nil and (bestDistance == nil or distance < bestDistance) then
+                if distOk and distance ~= nil and distance <= 2.0 and (bestDistance == nil or distance < bestDistance) then
                     bestTarget = candidate
                     bestDistance = distance
                 end
@@ -9925,105 +14223,11 @@ local function Skynet_RegisterAllOsirisListeners()
         end
         if not bestTarget then return false, nil end
 
-        -- Caster's own size tier (small -> Bonus Action variants, medium_large -> Action
-        -- variants of both spell families). Skynet_IsSmallRopeTieUpCandidate's own caller
-        -- already restricts this whole feature to "small" classification today, but this
-        -- asks apcs_RestSystem's own tier function directly rather than assuming, so this
-        -- function stays correct on its own terms if that gate is ever loosened later.
-        local tierOk, tier = pcall(function()
-            if Mods.apcs_RestSystem.APCSRopeTieUp and Mods.apcs_RestSystem.APCSRopeTieUp.GetTieUpDCTier then
-                return Mods.apcs_RestSystem.APCSRopeTieUp.GetTieUpDCTier(enemyId)
-            end
-            return nil
-        end)
-        local isSmallTier = not (tierOk and tier == "medium_large")
-
-        local isGrappling = false
-        local bridgeOk, bridgeResult = pcall(function()
-            if Mods.apcs_RestSystem.APCSGrapplingBridge and Mods.apcs_RestSystem.APCSGrapplingBridge.IsGrapplingTarget then
-                return Mods.apcs_RestSystem.APCSGrapplingBridge.IsGrapplingTarget(enemyId, bestTarget)
-            end
-            return false
-        end)
-        if bridgeOk then isGrappling = (bridgeResult == true) end
-
-        -- PASS #47: a grappledOnly caller (the post-attack follow-up hook) only cares about
-        -- finishing off a target it's actually grappling right now — refusing early here
-        -- means it never falls through to a fresh general/incapacitated attempt on some
-        -- OTHER nearest target, which would just duplicate what Priority 0.75 already tried
-        -- earlier this turn.
-        if grappledOnly and not isGrappling then return false, nil end
-
-        -- PASS #52: grapple-first setup, when requested and not already grappling. See the
-        -- big comment above this function for the full reasoning. Only attempted when the
-        -- caster actually has Target_Grapple (soft-dependency on DrKekyll_GrapplingFramework
-        -- or similar, same as the existing ROPE TIE-UP GRAPPLE LEAD-IN scoring nudge checks);
-        -- if that's unavailable, or the cast itself fails, falls straight through to the
-        -- normal tie-up selection below instead of returning early, so a caller still gets
-        -- SOMETHING attempted this call rather than nothing.
-        if preferGrappleSetup and not grappledOnly and not isGrappling then
-            local hasGrappleOk, hasGrapple = pcall(function() return Osi.HasSpell(enemyId, "Target_Grapple") end)
-            if hasGrappleOk and hasGrapple == 1 then
-                local grappleCastOk = pcall(function() return Osi.UseSpell(enemyId, "Target_Grapple", bestTarget) end)
-                if grappleCastOk then
-                    log("  APCS ROPE TIE-UP: " .. tostring(enemyId) .. " grapples " .. tostring(bestTarget) ..
-                        " first (setup for a safer, interrupt-less tie-up)")
-                    return true, "action"
-                end
-            end
-        end
-
-        -- PASS #48: the user split the grappled family by caster size tier too, mirroring
-        -- the general/incapacitated families — Target_apcs_Rope_TieUp_Grappled_BonusAction
-        -- (using Target_apcs_Rope_TieUp_Grappled, UseCosts "BonusActionPoint:1") now exists
-        -- alongside the original medium/large Action-cost entry, confirmed directly in
-        -- apcs_RestSystem's own Spell_Target.txt and Shared/Rope.lua's new
-        -- ropeTieUpGrappledSpellBySizeTier table. This is exactly the data change pass #47
-        -- anticipated as needed for the user's same-turn grapple+tie-up combo to actually
-        -- work for a 1-action small-tier enemy — with it in place, and this function's cost
-        -- resolution already dynamic (reads whichever spell's real UseCosts, below), the
-        -- post-attack follow-up hook now genuinely lands the combo instead of only firing on
-        -- a leftover prior-turn grapple. See Maintenance history pass #48.
-        -- PASS #51: the incapacitated branch that used to sit here is gone (see the PASS #51
-        -- comment above this function) — only isGrappling vs. general remain. The general
-        -- medium/large spell ID is now "Target_apcs_Rope_TieUp_MediumLarge", not the bare
-        -- "Target_apcs_Rope_TieUp" (that bare ID is item-embedded only now, never granted).
-        local spellId
-        if isGrappling then
-            spellId = isSmallTier and "Target_apcs_Rope_TieUp_Grappled_BonusAction" or "Target_apcs_Rope_TieUp_Grappled"
-        else
-            spellId = isSmallTier and "Target_apcs_Rope_TieUp_Small" or "Target_apcs_Rope_TieUp_MediumLarge"
-        end
-
-        -- PASS #47: resolve the REAL cost from the chosen spell's own UseCosts stat at cast
-        -- time (same parsing Skynet_PostAttackEscape/pass #42 already uses) instead of
-        -- hardcoding "action"/"bonus" per spell name — this family's costs have already
-        -- changed three times this session purely because the user's own mod kept changing
-        -- them, so reading the real stat means a future change takes effect automatically.
-        local costType = nil
-        local propsOk, spellProps = pcall(GetSpellProperties, spellId, enemyId)
-        if propsOk and spellProps and spellProps.useCosts and spellProps.useCosts ~= "" then
-            local uc = string.lower(spellProps.useCosts)
-            if uc:find("bonusactionpoint") then
-                costType = "bonus"
-            elseif uc:find("actionpoint") then
-                costType = "action"
-            end
-        end
-
-        -- When the caller supplied real resource counts (the post-attack follow-up hook
-        -- does; Priority 0.75 doesn't — see the big comment above this function), refuse to
-        -- cast something the turn can no longer actually pay for.
-        if remainingAction ~= nil or remainingBonusAction ~= nil then
-            if costType == "action" and (remainingAction or 0) <= 0 then return false, nil end
-            if costType == "bonus" and (remainingBonusAction or 0) <= 0 then return false, nil end
-        end
-
-        local castOk = pcall(function() return Osi.UseSpell(enemyId, spellId, bestTarget) end)
+        local castOk = Skynet_UseSpellOnTarget(enemyId, bestTarget, spellId)
         if castOk then
-            log("  APCS ROPE TIE-UP: " .. tostring(enemyId) .. " attempts " .. spellId .. " on " .. tostring(bestTarget) ..
-                (isGrappling and " (already grappled — no interrupt)" or ""))
-            return true, costType
+            log("  APCS ROPE TIE-UP: " .. tostring(enemyId) .. " ties up " .. tostring(bestTarget) ..
+                string.format(" (%.1f m away, prone/asleep/unconscious/downed)", bestDistance))
+            return true, "action"
         end
         return false, nil
     end
@@ -10155,17 +14359,27 @@ local function Skynet_RegisterAllOsirisListeners()
             end
             -- PASS #56: Heroic Action Surge only when the HP rule allows it, even to equip looted gear.
             if usable and spellId == "Shout_HeroicActionSurge" then
-                local allowedHas, whyHas = Skynet_ExtraordinaryAllowed(enemyId, spellId)
+                local allowedHas, whyHas, finishFoe = Skynet_ExtraordinaryAllowed(enemyId, spellId)
+                -- PASS #108: allowed only to finish a dangerous foe - the surge is kept for that attack
+                if allowedHas and finishFoe then
+                    allowedHas, whyHas = false, "kept for the finishing blow (" .. tostring(whyHas) .. ")"
+                end
                 if not allowedHas then
                     log("  EXTRAORDINARY GATE: not surging to equip gear — " .. tostring(whyHas))
                     usable = false
                 end
+            end
+            -- PASS #105: one surge a turn
+            if usable and SkynetSurge and SkynetSurge.isSurge(spellId) and SkynetSurge.surgedThisTurn(enemyId) then
+                log("  EQUIP LOOTED GEAR: not surging — " .. tostring(enemyId):sub(1,40) .. " already surged this turn")
+                usable = false
             end
             if usable and not Skynet_HasUsedLimitedSpell(enemyId, spellId) then
                 local beforeAction, beforeBonus = Skynet_GetRealActionPoints(enemyId)
                 local castOk = pcall(function() return Osi.UseSpell(enemyId, spellId, enemyId) end)
                 if castOk then
                     Skynet_MarkLimitedSpellUsed(enemyId, spellId)
+                    if SkynetSurge and SkynetSurge.isSurge(spellId) then SkynetSurge.noteOwn(enemyId, spellId) end   -- PASS #105
                     local afterAction, afterBonus = Skynet_GetRealActionPoints(enemyId)
                     local costType = nil
                     if beforeBonus ~= nil and afterBonus ~= nil and afterBonus < beforeBonus then
@@ -10258,6 +14472,10 @@ local function Skynet_RegisterAllOsirisListeners()
         local characterResolved = resolveUuid(character)
         if characterResolved == "" then return end
 
+        -- PASS #72: before anything else, the acting character's spells on the AI-hide list must really be hidden from
+        -- the engine's AI (it starts on the turn whoever plays it) - see SkynetAIHide.lua.
+        if SkynetAIHide and SkynetAIHide.ensureFor then pcall(SkynetAIHide.ensureFor, characterResolved) end
+
         -- PASS #66: anything the player controls (party, custom avatar, modded companion, the player's summons
         -- and familiars) is the player's turn: no ally logic, no archetype, no base-AI suppression. One log line,
         -- except for the origin/avatar names that were always skipped silently.
@@ -10287,8 +14505,20 @@ local function Skynet_RegisterAllOsirisListeners()
         if isEnemy and not shouldProcessEnemy(characterResolved) then return end
         if isAlly and not shouldProcessAlly(characterResolved) then return end
 
+        -- PASS #109: a singing enemy with only hidden characters (or nobody in sight for turns) to sing to stops first
+        if isEnemy and SkynetSong then pcall(SkynetSong.turnStarted, characterResolved) end
+
         if IsSurprised(characterResolved) then
-            log("TurnStarted for " .. (isAlly and "ALLY" or "ENEMY") .. ": " .. characterResolved .. " — SURPRISED, skipping")
+            -- PASS #100 (user, 2026-12-06): a surprised enemy's WHOLE turn goes to the base game AI, which knows the
+            -- SURPRISED condition (can't act or move) and passes the turn. PASS #86 instead froze the turn itself
+            -- (PAUSED + do-nothing archetype, a watch that ended it after the resist rolls) — in game the enemy still
+            -- did an action while it was being skipped. No suppress and no watch now: just hand the turn over, like
+            -- every other base-game-control status. PASS #63's take-back still lets Skynet play the turn if a resist
+            -- roll removes SURPRISED before the base game AI acts (Skynet_NoteBaseControlTurn below).
+            log("TurnStarted for " .. (isAlly and "ALLY" or "ENEMY") .. ": " .. characterResolved ..
+                " — SURPRISED: the full turn goes to the base game AI (a surprised creature can't act or move)")
+            actedThisTurn[characterResolved] = true
+            pcall(Skynet_NoteBaseControlTurn, characterResolved, "surprised")   -- PASS #63
             return
         end
         if IsNecromite(characterResolved) then
@@ -10311,32 +14541,8 @@ local function Skynet_RegisterAllOsirisListeners()
             return
         end
 
-        -- PASS #45 (corrects pass #44's spell choice, and relocates the apcs_RestSystem
-        -- attempt out of this function entirely): the user confirmed directly that
-        -- Target_apcs_Bandit_Rope_TieUp (free, UseCosts "") is Shared/BanditBehavior.lua's
-        -- OWN EXCLUSIVE spell for flagged bandit ambushers specifically — NOT a generic
-        -- spell any small/sneaky creature should use. "The tie up everywhere else [i.e. the
-        -- version small creatures, the player, and normal/large creatures all use] costs an
-        -- action in that mod." Since the real small-creature mechanism
-        -- (Target_apcs_Rope_TieUp_Small / its grappled variant) costs a genuine Action, it
-        -- needs this file's real per-turn resource ledger to deduct it correctly — which
-        -- this onTurnStarted function runs too early to have (that bookkeeping lives inside
-        -- Skynet_AITurn). So the apcs_RestSystem attempt itself has moved to
-        -- Skynet_SelfPrepare's new Priority 0.75 (below, in that function), where
-        -- `deductAction` is already the established pattern (see pass #42). This gate here
-        -- now ONLY covers Gray's Bondage's own native item-use fallback, for an install
-        -- that has Gray's Bondage but NOT apcs_RestSystem loaded at all — apcs_RestSystem,
-        -- when loaded, is always the preferred/exclusive path, so this is skipped entirely
-        -- whenever Mods.apcs_RestSystem is present. See Skynet_IsSmallRopeTieUpCandidate
-        -- above and Maintenance history pass #43/#44/#45.
-        if isEnemy and (Mods == nil or Mods.apcs_RestSystem == nil) and Skynet_IsSmallRopeTieUpCandidate(characterResolved) then
-            local ropeOk, ropeItem = pcall(function() return Osi.GetItemByTagInInventory("OBJ_Rope_Pier", characterResolved) end)
-            if ropeOk and ropeItem ~= nil and ropeItem ~= "" and math.random(100) <= 40 then
-                log("TurnStarted for ENEMY: " .. characterResolved .. " — ROPE TIE-UP: deferring to base AI (Gray's Bondage native item, no apcs_RestSystem loaded)")
-                actedThisTurn[characterResolved] = true
-                return
-            end
-        end
+        -- Rope tie-ups are no longer an item the base-game AI uses. Skynet_PlanTieUp, inside
+        -- Skynet_AITurn, decides Restrain Target, a grapple lead-in, or the Rest System's Tie Up.
 
         local characterRaw = characterResolved
         local spells = GetEnemyAvailableSpells(characterRaw)
@@ -10347,9 +14553,23 @@ local function Skynet_RegisterAllOsirisListeners()
         log("TurnStarted for " .. (isAlly and "ALLY" or "ENEMY") .. ": " .. characterRaw .. " (" .. #spells .. " spells considered, " .. bookCount .. " in the spell book)")
 
         SkynetFC.completed[characterRaw] = nil
+        if Skynet_HazardHoldTurn then Skynet_HazardHoldTurn[resolveUuid(characterRaw)] = nil end   -- PASS #97: per turn
         Skynet_SuppressBaseAI(characterRaw)
-        Skynet_AITurn(characterRaw, isAlly)
-        if SkynetFC.completed[characterRaw] then
+        -- PASS #68: an origin companion outside the party never goes to the base game AI (see Skynet_KeepsWholeTurn):
+        -- a planning error, a hand-off or a turn with no attack ends with Skynet walking toward the fight and ending
+        -- the turn itself.
+        local keepWhole = Skynet_KeepsWholeTurn(characterRaw)
+        if keepWhole then
+            local okT, errT = pcall(Skynet_AITurn, characterRaw, isAlly)
+            if not okT then log("  KEEP TURN: Skynet's plan for " .. characterRaw:sub(1,40) .. " failed: " .. tostring(errT)) end
+        else
+            Skynet_AITurn(characterRaw, isAlly)
+        end
+        local keyRaw = resolveUuid(characterRaw)
+        if keepWhole and (not SkynetFC.completed[characterRaw]
+            or (Skynet_NoAttackHandOff[keyRaw] and not Skynet_TurnQueued[keyRaw])) then
+            Skynet_KeepTurnFallback(characterRaw, keepWhole)
+        elseif SkynetFC.completed[characterRaw] then
             -- Skynet planned a full turn: it stays in control until the queued actions resolve, then ends
             -- the turn itself. The base game AI is never handed a half-finished turn.
             SkynetFC.finishWhenDone(characterRaw)
@@ -10370,18 +14590,129 @@ local function Skynet_RegisterAllOsirisListeners()
     safeRegister("TurnStarted", 1, "before", onTurnStarted)
     safeRegister("TurnStarted", 2, "before", onTurnStarted)
 
+    -- PASS #105: an Action Surge the base game AI casts on a turn Skynet is playing -> Skynet plays the extra action
+    -- (SkynetSurge, next to SkynetFC). The planner it re-runs is this onTurnStarted. PASS #106: also on a turn the base
+    -- game AI plays from the start, whose casts in flight SkynetSurge counts itself (castStarted below, castResolved).
+    SkynetSurge.onTurnStarted = onTurnStarted
+    safeRegister("CastSpell", 5, "after", function(caster, spell, _, _, storyActionId)
+        pcall(SkynetSurge.castResolved, safeStr(caster), storyActionId)   -- PASS #106
+        pcall(SkynetSurge.onCast, safeStr(caster), safeStr(spell))
+    end)
+    safeRegister("CombatEnded", 1, "after", function()
+        pcall(SkynetSurge.reset)
+    end)
+
     -- Feed for SkynetFC (Skynet ends its own turns): a cast starts with UsingSpell, resolves with CastSpell,
     -- and TurnEnded cancels any watch still running for that character.
     safeRegister("UsingSpell", 5, "after", function(caster, spell, _, _, storyActionId)
         SkynetFC.castStarted(safeStr(caster), storyActionId)
         pcall(Skynet_NoteTurnCast, safeStr(caster))   -- PASS #63
         pcall(SkynetMove.noteCast, safeStr(caster), safeStr(spell))   -- PASS #64
+        pcall(SkynetFC.castAfterRestriction, safeStr(caster), safeStr(spell))   -- PASS #77 (diagnostics)
+        pcall(Skynet_NoteRageRecast, safeStr(caster), safeStr(spell))   -- PASS #91
+        pcall(SkynetSurge.castStarted, safeStr(caster), storyActionId)   -- PASS #106
     end)
     safeRegister("TurnEnded", 1, "after", function(character)
         SkynetFC.turnEnded(safeStr(character))
         pcall(Skynet_CheckDisengageMoved, safeStr(character))   -- PASS #62
         pcall(Skynet_ClearBaseControlTurn, safeStr(character))  -- PASS #63
         pcall(SkynetMove.turnEnded, safeStr(character))         -- PASS #64
+        if SkynetOncePerTurn then pcall(SkynetOncePerTurn.turnEnded, safeStr(character)) end  -- PASS #87
+        pcall(SkynetSurge.reset, safeStr(character))                                          -- PASS #105
+    end)
+
+    -- PASS #79: reaction prompts freeze Skynet's turn clocks (see SkynetFC.promptStarted). Declining a prompt may
+    -- not fire ReactionInterruptUsed, hence the ServerInterruptDecision system update as well; whether that system
+    -- hook exists in this bg3se build is logged once at registration.
+    safeRegister("ReactionInterruptActionNeeded", 1, "after", function(character)
+        pcall(SkynetFC.promptStarted, safeStr(character))
+    end)
+    safeRegister("ReactionInterruptUsed", 3, "after", function(character, interrupt, isAutoTriggered)
+        if SkynetFC.prompt then
+            pcall(SkynetFC.promptEnded, "used " .. safeStr(interrupt) .. (tostring(isAutoTriggered) == "1" and ", auto-triggered" or ""))
+        end
+        if SkynetReact then pcall(SkynetReact.onUsed, safeStr(character), safeStr(interrupt), isAutoTriggered) end   -- PASS #83 (after the pause ends)
+    end)
+    do
+        local okSU, errSU = pcall(function()
+            Ext.Entity.OnSystemUpdate("ServerInterruptDecision", function() pcall(SkynetFC.promptDecisionTick) end)
+        end)
+        Ext.Utils.Print(LOG_PREFIX .. "  PASS #79: ServerInterruptDecision system hook " ..
+            (okSU and "registered" or ("NOT available (" .. tostring(errSU) .. ") — declined prompts resume on the next cast or after " ..
+            math.floor(SkynetFC.PROMPT_CAP_MS / 1000) .. " s")))
+    end
+
+    -- PASS #83: what each caster just started (to guess what a declined prompt was for); reactions refresh at the
+    -- start of a character's own turn; nothing carries over between fights.
+    safeRegister("UsingSpell", 5, "after", function(caster, spell)
+        if SkynetReact then pcall(SkynetReact.noteCast, safeStr(caster), safeStr(spell), "") end
+    end)
+    safeRegister("UsingSpellOnTarget", 6, "after", function(caster, target, spell)
+        if SkynetReact then pcall(SkynetReact.noteCast, safeStr(caster), safeStr(spell), safeStr(target)) end
+    end)
+    safeRegister("TurnStarted", 1, "after", function(character)
+        if SkynetReact then pcall(SkynetReact.turnStarted, safeStr(character)) end
+    end)
+    safeRegister("CombatEnded", 1, "after", function()
+        if SkynetReact then pcall(SkynetReact.combatEnded) end
+    end)
+    -- PASS #109: Luring Song started by the base game AI; a song that outlives the fight
+    safeRegister("StatusApplied", 4, "after", function(guid, status)
+        if SkynetSong and SkynetSong.isAura(status) then pcall(SkynetSong.applied, safeStr(guid), tostring(status)) end
+    end)
+    safeRegister("CombatEnded", 1, "after", function()
+        if SkynetSong then pcall(SkynetSong.combatEnded) end
+    end)
+    -- PASS #84: a planned grapple held (Gray's Bondage ties up 1.5 s later); the roper's turn is over
+    safeRegister("StatusApplied", 4, "after", function(victim, status, causee)
+        if tostring(status) ~= "GRAPPLED" then return end
+        if SkynetTie then pcall(SkynetTie.onGrappled, safeStr(victim), safeStr(causee)) end
+    end)
+    safeRegister("TurnEnded", 1, "after", function(character)
+        if SkynetTie then pcall(SkynetTie.turnEnded, safeStr(character)) end
+    end)
+
+    -- PASS #76: SURPRISED can arrive late or leave early. Sensible Ambushing applies the vanilla SURPRISED at
+    -- CombatStarted (it lands a moment later, after Skynet may already have queued a turn) and may remove it again
+    -- (its MCM "applies to" rules, or a successful resist roll via Osi.RequestPassiveRoll).
+    --   * applied while Skynet runs this character's turn -> SkynetFC.surprised drops the queued actions and holds
+    --     the turn (the watch ends it after SURPRISE_WAIT_MS);
+    --   * removed while that hold is on -> the surprise was resisted: Skynet plans the turn again;
+    --   * removed on a turn Skynet skipped for surprise -> PASS #63's take-back (same 4 s window, and not if the
+    --     base game AI already cast something).
+    safeRegister("StatusApplied", 4, "after", function(guid, status)
+        if tostring(status) ~= "SURPRISED" then return end
+        if SkynetSurprise then pcall(SkynetSurprise.applied, safeStr(guid)) end   -- PASS #86
+        pcall(SkynetFC.surprised, safeStr(guid))
+    end)
+    safeRegister("StatusRemoved", 4, "after", function(guid, status)
+        if tostring(status) ~= "SURPRISED" then return end
+        if SkynetSurprise then pcall(SkynetSurprise.removed, safeStr(guid)) end   -- PASS #86
+        local charStr = safeStr(guid)
+        local key = resolveUuid(charStr)
+        if key == "" or IsSurprised(key) then return end
+        local w = SkynetFC.watch[key]
+        local why = nil
+        if w and w.surprisedAt then
+            SkynetFC.watch[key] = nil   -- the held watch stops at its next poll; onTurnStarted starts a new one
+            why = "SURPRISED was resisted mid-turn — Skynet plans the turn again"
+        else
+            local rec = Skynet_BaseControlTurn[key]
+            if rec and rec.reason == "surprised" then
+                local tbOk, takeBack = pcall(Skynet_ShouldTakeBackTurn, key)
+                if tbOk and takeBack then why = "SURPRISED was removed at the start of the turn — Skynet takes the turn back" end
+            end
+        end
+        if not why then return end
+        actedThisTurn[key] = nil
+        actedThisTurn[charStr] = nil
+        log("  " .. why .. " for " .. key:sub(1,40))
+        local runOk, runErr = pcall(onTurnStarted, charStr)
+        if not runOk then log("  SURPRISE TAKE BACK failed: " .. tostring(runErr)) end
+    end)
+    -- PASS #86: follow NoFastTravel's surprise resist rolls (see SkynetSurprise)
+    safeRegister("RollResult", 6, "after", function(eventName, roller, _, resultType)
+        if SkynetSurprise then pcall(SkynetSurprise.rollResult, eventName, safeStr(roller), resultType) end
     end)
 
     -- PASS #62: watch for the base game AI misusing an enemy's leftovers (Help on someone it is fighting,
@@ -10391,6 +14722,12 @@ local function Skynet_RegisterAllOsirisListeners()
     end)
     safeRegister("CastSpell", 5, "after", function(caster, spell)
         pcall(Skynet_OnDisengageCast, safeStr(caster), safeStr(spell))
+        if SkynetSpells then pcall(SkynetSpells.onCast, safeStr(caster), safeStr(spell)) end   -- PASS #92 (spell slots)
+        -- PASS #87: the base game AI repeating a once-per-turn spell (Ready Attack...) Skynet already cast this turn
+        local c = safeStr(caster)
+        if c ~= "" and SkynetOncePerTurn and (IsActualEnemy(c) or IsActualAlly(c)) then
+            pcall(SkynetOncePerTurn.castSeen, c, safeStr(spell))
+        end
     end)
 
     -- PASS #56: per-fight attack record for the Hyper Focus rule (Skynet_IsOffenseFailing). An attempt is a
@@ -10402,7 +14739,8 @@ local function Skynet_RegisterAllOsirisListeners()
         local combat = tostring(CurrentCombatId or "")
         local rec = Skynet_OffenseRecord[key]
         if not rec or rec.combat ~= combat then
-            rec = { combat = combat, attempts = {}, hits = {}, nAttempts = 0, nHits = 0, damage = 0, seq = 0 }
+            rec = { combat = combat, attempts = {}, hits = {}, nAttempts = 0, nHits = 0, damage = 0, seq = 0,
+                    roundHit = {}, maxRound = 0 }   -- PASS #108
             Skynet_OffenseRecord[key] = rec
         end
         return rec
@@ -10439,6 +14777,18 @@ local function Skynet_RegisterAllOsirisListeners()
             rec.nHits = rec.nHits + 1
         end
         rec.damage = rec.damage + amount
+        -- PASS #108: the most this attacker did to one target in one round (Skynet_FoeThreat)
+        local def = resolveUuid(safeStr(defender))
+        if def ~= "" and def ~= resolveUuid(atk) then
+            rec.roundHit = rec.roundHit or {}
+            rec.roundHit[def] = (rec.roundHit[def] or 0) + amount
+            if rec.roundHit[def] > (rec.maxRound or 0) then rec.maxRound = rec.roundHit[def] end
+        end
+    end)
+    -- PASS #108: a character's round starts with its own turn
+    safeRegister("TurnStarted", 1, "after", function(character)
+        local rec = Skynet_OffenseRecord[resolveUuid(safeStr(character))]
+        if rec then rec.roundHit = {} end
     end)
 
     safeRegister("CastSpell", 5, "after", function(caster, spell, spellType, spellElement, storyActionId)
@@ -10777,6 +15127,8 @@ local function Skynet_RegisterAllOsirisListeners()
         if reason then
             BaseGameControlled[charStr] = reason
             log("  BASE GAME CONTROL: " .. charStr:sub(1,40) .. " marked (" .. reason .. " via " .. statusStr .. ")")
+            -- PASS #77: landed during a turn Skynet already queued -> drop the queue, end or hand back the turn
+            pcall(SkynetFC.restricted, charStr, statusStr, reason, safeStr(causee))
         end
     end)
 
@@ -11257,7 +15609,8 @@ pcall(function()
         Settings.EnemyBuffExtraBonusActions = Mods.BG3MCM.MCMAPI:GetSettingValue("EnemyBuffExtraBonusActions", modUUID) or 0
         local awVal = Mods.BG3MCM.MCMAPI:GetSettingValue("EnemyAllowWildshape", modUUID)
         if awVal ~= nil then Settings.EnemyAllowWildshape = awVal end
-        Settings.EnablePassiveCapping = Mods.BG3MCM.MCMAPI:GetSettingValue("EnablePassiveCapping", modUUID) or 20
+        -- PASS #95: "Spells Skynet weighs per character" replaces the Passive Cap (0 = every spell; 0 is kept, Lua's 0 is true)
+        Settings.SpellsWeighed = Mods.BG3MCM.MCMAPI:GetSettingValue("SpellsWeighed", modUUID) or 60
         -- Adaptive targeting (pass #21). Boolean uses an explicit nil-check rather than the
         -- "value or default" idiom used above, since that idiom can't distinguish a real
         -- `false` from "not set" and would silently ignore the player disabling this in MCM.
@@ -11282,7 +15635,7 @@ function Skynet_StepBackIfInvisible(enemyId, players, spell)
 end
 
 Ext.Utils.Print(LOG_PREFIX .. "Skynet Tactical AI loaded. Archetype system active — base AI nullified for Skynet-controlled enemies.")
-Ext.Utils.Print(LOG_PREFIX .. "MCM toggles: Reactive Counters (off), Enemy Downed System (off), Passive Capping (on).")
+Ext.Utils.Print(LOG_PREFIX .. "MCM toggles: Reactive Counters (off), Enemy Downed System (off), Spells weighed per character (up to 60, 0 = all).")   -- PASS #95
 
 -- Direct registration at module load time ensures listeners are live before SessionLoaded fires.
 local regOk, regErr = pcall(Skynet_RegisterAllOsirisListeners)

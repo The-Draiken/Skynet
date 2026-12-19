@@ -32,6 +32,16 @@ if not _G.Skynet_BootstrapRan then
         skynet_print("Ext.Require('Server/SkynetGates.lua') succeeded")
     end
 
+    -- PASS #92: the spell reader (what each spell really does, its resource costs). Skynet.lua guards every call.
+    local okS, errS = pcall(function()
+        Ext.Require("Server/SkynetSpells.lua")
+    end)
+    if not okS then
+        skynet_error("pcall Ext.Require('Server/SkynetSpells.lua') FAILED: " .. tostring(errS))
+    else
+        skynet_print("Ext.Require('Server/SkynetSpells.lua') succeeded")
+    end
+
     -- Turn trace (MCM toggle): loaded before Skynet.lua so its TurnStarted listener runs before Skynet's own.
     local okT, errT = pcall(function()
         Ext.Require("Server/SkynetTrace.lua")
@@ -95,6 +105,38 @@ if not _G.Skynet_BootstrapRan then
         skynet_error("pcall Ext.Require('Server/CXHighLevelSlots.lua') FAILED: " .. tostring(err3))
     else
         skynet_print("Ext.Require('Server/CXHighLevelSlots.lua') succeeded")
+    end
+
+    -- PASS #71: hide spells the base game AI cannot handle from it (MCM: HideAIRiskSpells / HideModEditedSpells)
+    local okH, errH = pcall(function()
+        Ext.Require("Server/SkynetAIHide.lua")
+    end)
+    if not okH then
+        skynet_error("pcall Ext.Require('Server/SkynetAIHide.lua') FAILED: " .. tostring(errH))
+    else
+        skynet_print("Ext.Require('Server/SkynetAIHide.lua') succeeded")
+    end
+
+    -- PASS #104: kill guard - a turn ends right after the character's kill when only movement is left (MCM:
+    -- EndTurnAfterKill, off by default). Loaded after Skynet.lua: it uses Skynet_PlayerControlledReason / Skynet_HoldsTurn.
+    local okK, errK = pcall(function()
+        Ext.Require("Server/SkynetKillGuard.lua")
+    end)
+    if not okK then
+        skynet_error("pcall Ext.Require('Server/SkynetKillGuard.lua') FAILED: " .. tostring(errK))
+    else
+        skynet_print("Ext.Require('Server/SkynetKillGuard.lua') succeeded")
+    end
+
+    -- PASS #110: every enemy left downed ends the fight, base-game XP (Skynet on its own; does nothing while the
+    -- Rest System is loaded - its own DownedVictory.lua and XP rules are in charge then).
+    local okV, errV = pcall(function()
+        Ext.Require("Server/SkynetDownedVictory.lua")
+    end)
+    if not okV then
+        skynet_error("pcall Ext.Require('Server/SkynetDownedVictory.lua') FAILED: " .. tostring(errV))
+    else
+        skynet_print("Ext.Require('Server/SkynetDownedVictory.lua') succeeded")
     end
 
     skynet_print("BootstrapServer.lua finished (end of file)")

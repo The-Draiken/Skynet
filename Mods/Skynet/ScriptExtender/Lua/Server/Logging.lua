@@ -43,6 +43,24 @@ local combatantActions = {}
 -- Cache for spell analysis to avoid repeated lookups
 local spellAnalysisCache = {}
 
+-- PASS #85: reading a stat field the object doesn't have makes bg3se print a red
+-- "LuaStatGetAttribute(): Stat object 'X' has no attribute named 'Y'" line, and pcall doesn't stop it. statRead
+-- remembers, per stat type (ModifierList: SpellData, Character, ...), each field that came back missing and never
+-- reads it again: at most one such line per field and type per session instead of one per cast (an existing
+-- field reads as a value or "", never nil). Returns ok, value like the pcall it replaces.
+local statMissing = {} -- ModifierList -> { [field] = true }
+local function statRead(stats, prop)
+  if stats == nil then return false, nil end
+  local okList, list = pcall(function() return stats.ModifierList end) -- direct: every stat has it
+  list = (okList and list ~= nil) and tostring(list) or "?"
+  local missing = statMissing[list]
+  if missing == nil then missing = {} statMissing[list] = missing end
+  if missing[prop] then return false, nil end
+  local ok, val = pcall(function() return stats[prop] end)
+  if not ok or val == nil then missing[prop] = true return false, nil end
+  return true, val
+end
+
 -- Track combatant classes, passives, abilities, and current statuses
 local combatantClasses = {}
 local combatantPassives = {}
@@ -1167,7 +1185,7 @@ local function getSpellCastingType(stats)
   if not stats then return "Unknown" end
 
   -- Safely check SpellFlags
-  local okFlags, flags = pcall(function() return stats.SpellFlags end)
+  local okFlags, flags = statRead(stats, "SpellFlags")
   if okFlags and flags then
     for _, flag in pairs(flags) do
       if flag == "IsBonusAction" then
@@ -1181,7 +1199,7 @@ local function getSpellCastingType(stats)
   end
 
   -- Safely check SpellActionType
-  local okActionType, actionType = pcall(function() return stats.SpellActionType end)
+  local okActionType, actionType = statRead(stats, "SpellActionType")
   if okActionType and actionType then
     local actionTypeLower = string.lower(actionType)
     if string.find(actionTypeLower, "bonus") then
@@ -1194,7 +1212,7 @@ local function getSpellCastingType(stats)
   end
 
   -- Safely check SpellType
-  local okSpellType, spellType = pcall(function() return stats.SpellType end)
+  local okSpellType, spellType = statRead(stats, "SpellType")
   if okSpellType and spellType then
     local spellTypeLower = string.lower(spellType)
     if string.find(spellTypeLower, "bonus") then
@@ -1208,35 +1226,24 @@ end
 local function getSpellResourceType(stats)
   if not stats then return "SpellSlot" end
 
-  local okLevel, level = pcall(function() return stats.Level end)
+  local okLevel, level = statRead(stats, "Level")
   if okLevel and level and level > 0 then
     return "SpellSlot"
   end
 
-  -- Safely check for SpellCostID property
-  local hasSpellCostID, spellCostID = pcall(function()
-    return stats.SpellCostID
-  end)
-
-  if hasSpellCostID and spellCostID and spellCostID ~= "" then
-    local ok, cost = pcall(function()
-      return Ext.Stats.Get(spellCostID)
-    end)
-    if ok and cost then
-      local hasGlyph, glyph = pcall(function()
-        return cost.ActionResourceGlyph
-      end)
-      if hasGlyph and glyph then
-        if string.find(string.lower(glyph), "bonus") then
-          return "BonusAction"
-        elseif string.find(string.lower(glyph), "action") then
-          return "Action"
-        end
-      end
+  -- PASS #85: spells have no SpellCostID field (every read printed a red "has no attribute" line); their cost is
+  -- the UseCosts string, e.g. "BonusActionPoint:1" or "ActionPoint:1;SpellSlotsGroup:1:1:2".
+  local okCosts, useCosts = statRead(stats, "UseCosts")
+  if okCosts and type(useCosts) == "string" and useCosts ~= "" then
+    local costs = string.lower(useCosts)
+    if string.find(costs, "bonusactionpoint", 1, true) then
+      return "BonusAction"
+    elseif string.find(costs, "actionpoint", 1, true) then
+      return "Action"
     end
   end
 
-  local okLevel2, level2 = pcall(function() return stats.Level end)
+  local okLevel2, level2 = statRead(stats, "Level")
   if okLevel2 and level2 and level2 > 0 then
     return "SpellSlot"
   else
@@ -1249,7 +1256,7 @@ local function isAbilitySpellCasting(spellId)
   if not stats then return false end
 
   -- Safely check SpellFlags
-  local okFlags, flags = pcall(function() return stats.SpellFlags end)
+  local okFlags, flags = statRead(stats, "SpellFlags")
   if okFlags and flags then
     for _, flag in pairs(flags) do
       if flag == "IsSpell" or flag == "IsConcentration" or flag == "HasSpellResult" then
@@ -1274,7 +1281,7 @@ local function analyzeSpell(spellId)
 
   -- Helper to safely get stats property
   local function safeGet(prop, default)
-    local ok, val = pcall(function() return stats[prop] end)
+    local ok, val = statRead(stats, prop) -- PASS #85: no read of fields this stat type lacks
     return ok and val ~= nil and val or default
   end
 
@@ -1342,7 +1349,7 @@ local function analyzeSpell(spellId)
   }
 
   -- Extract damage data (safely)
-  local okDamage, damageData = pcall(function() return stats.Damage end)
+  local okDamage, damageData = statRead(stats, "Damage")
   if okDamage and damageData then
     for _, dmg in ipairs(damageData) do
       table.insert(analysis.damage, {
@@ -1354,7 +1361,7 @@ local function analyzeSpell(spellId)
   end
 
   -- Extract status effects (safely)
-  local okStatuses, statusData = pcall(function() return stats.Statuses end)
+  local okStatuses, statusData = statRead(stats, "Statuses")
   if okStatuses and statusData then
     for _, status in ipairs(statusData) do
       table.insert(analysis.statuses, {
@@ -1367,7 +1374,7 @@ local function analyzeSpell(spellId)
   end
 
   -- Extract stat boosts (safely)
-  local okBoosts, boostData = pcall(function() return stats.StatsBoosts end)
+  local okBoosts, boostData = statRead(stats, "StatsBoosts")
   if okBoosts and boostData then
     for _, boost in ipairs(boostData) do
       table.insert(analysis.statsBoosts, {
@@ -1379,7 +1386,7 @@ local function analyzeSpell(spellId)
   end
 
   -- Extract flags (safely)
-  local okFlags, flagData = pcall(function() return stats.SpellFlags end)
+  local okFlags, flagData = statRead(stats, "SpellFlags")
   if okFlags and flagData then
     for _, flag in ipairs(flagData) do
       table.insert(analysis.flags, flag)
@@ -1390,7 +1397,7 @@ local function analyzeSpell(spellId)
   end
 
   -- Extract tags (safely)
-  local okTags, tagData = pcall(function() return stats.Tags end)
+  local okTags, tagData = statRead(stats, "Tags")
   if okTags and tagData then
     for _, tag in ipairs(tagData) do
       table.insert(analysis.tags, tag)
@@ -1469,7 +1476,7 @@ local function noteCast(caster, target, spell, storyActionID)
     if stats then
       local castingType = getSpellCastingType(stats)
       local resourceType = getSpellResourceType(stats)
-      local okLevel, spellLevel = pcall(function() return stats.Level end)
+      local okLevel, spellLevel = statRead(stats, "Level")
       spellLevel = okLevel and spellLevel or 0
 
       -- Track action/bonus action usage
@@ -1670,7 +1677,7 @@ local function getCharacterResistances(characterGuid)
   end
 
   -- Check innate Resistance
-  local okRes, resVal = pcall(function() return stats.Resistance end)
+  local okRes, resVal = statRead(stats, "Resistance")
   if okRes and resVal then
     for _, dt in ipairs(parseResistanceList(resVal)) do
       if not resistances[dt] then
@@ -1680,7 +1687,7 @@ local function getCharacterResistances(characterGuid)
   end
 
   -- Check innate Immunity
-  local okImm, immVal = pcall(function() return stats.ImmuneToDamage end)
+  local okImm, immVal = statRead(stats, "ImmuneToDamage")
   if okImm and immVal then
     for _, dt in ipairs(parseResistanceList(immVal)) do
       resistances[dt] = "Immunity"
@@ -1688,7 +1695,7 @@ local function getCharacterResistances(characterGuid)
   end
 
   -- Check innate Vulnerability
-  local okVul, vulVal = pcall(function() return stats.VulnerableToDamage end)
+  local okVul, vulVal = statRead(stats, "VulnerableToDamage")
   if okVul and vulVal then
     for _, dt in ipairs(parseResistanceList(vulVal)) do
       resistances[dt] = "Vulnerability"
@@ -2465,7 +2472,7 @@ Ext.Osiris.RegisterListener("UsingSpell", 6, "after", function(caster, spellId, 
   if current == nil then return end
   local stats = Ext.Stats.Get(spellId)
   if stats then
-    local okFlags, flags = pcall(function() return stats.SpellFlags end)
+    local okFlags, flags = statRead(stats, "SpellFlags")
     if okFlags and flags then
       for _, flag in pairs(flags) do
         if flag == "IsConcentration" then
@@ -2512,7 +2519,7 @@ Ext.Osiris.RegisterListener("UsingSpell", 6, "after", function(caster, spellId, 
   local isConcentration = false
   local stats = Ext.Stats.Get(spellId)
   if stats then
-    local okFlags, flags = pcall(function() return stats.SpellFlags end)
+    local okFlags, flags = statRead(stats, "SpellFlags")
     if okFlags and flags then
       for _, flag in pairs(flags) do
         if flag == "IsConcentration" then

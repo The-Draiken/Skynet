@@ -195,6 +195,8 @@ function G.noteQueued(caster, target, spellId)
     local key = norm(target ~= nil and target ~= "" and target or caster)
     for _, st in ipairs(info.statuses) do G.queuedStatuses[key .. "|" .. st] = true end
   end
+  -- PASS #92: the spell reader counts bonus-action casts and pays spell slots / class resources forced casts skip
+  if SkynetSpells and SkynetSpells.noteQueued then pcall(SkynetSpells.noteQueued, caster, spellId) end
 end
 
 --- True while a concentration spell queued by Skynet this turn has not been cleared yet.
@@ -209,6 +211,7 @@ function G.beginTurn(caster)
   G.planned[norm(caster)] = nil
   G.steppedBack[norm(caster)] = nil
   G.queuedStatuses = {}
+  if SkynetSpells and SkynetSpells.beginTurn then pcall(SkynetSpells.beginTurn, caster) end   -- PASS #92
 end
 
 -- ==================== AI ARCHETYPE: SAVE BEFORE BLANKING, RESTORE WHEN HANDING BACK ====================
@@ -308,6 +311,76 @@ end
 
 local function hasRangedWeapon(enemy)
   return equippedIn(enemy, "Ranged Main Weapon") ~= nil
+end
+
+-- PASS #101 (Grove raid 2026-12-10, Zevlor): Sacred Weapon puts its status on the WEAPON
+-- (ApplyEquipmentStatus(MainHand, SACRED_WEAPON, 100, 10)), never on the caster, so "does the caster already have it"
+-- was always no and he cast it again every turn - a Bonus Action and a Channel Oath charge each time, for nothing.
+-- G.equipmentStatuses: what a spell puts on equipment, { { slot = "Melee Main Weapon", status = "SACRED_WEAPON" } }.
+-- G.equipmentAffected: true when that is already on the caster's weapon, or when there is no such weapon to put it on.
+G.equipCache = {}
+
+function G.equipSlotName(raw)
+  local s = string.lower(tostring(raw or "")):gsub("[^%a]", "")
+  if s:find("ranged", 1, true) then return s:find("off", 1, true) and "Ranged Offhand Weapon" or "Ranged Main Weapon" end
+  if s:find("off", 1, true) then return "Melee Offhand Weapon" end
+  if s == "" or s:find("main", 1, true) then return "Melee Main Weapon" end
+  return nil
+end
+
+function G.equipmentStatuses(spellId)
+  local id = tostring(spellId or "")
+  if G.equipCache[id] then return G.equipCache[id] end
+  local out = {}
+  local function add(slotRaw, status)
+    local slot = G.equipSlotName(slotRaw)
+    status = tostring(status or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if slot and status ~= "" then out[#out + 1] = { slot = slot, status = status } end
+  end
+  pcall(function()
+    local stat = Ext.Stats.Get(id)
+    if not stat then return end
+    for _, fieldName in ipairs({ "SpellProperties", "SpellSuccess" }) do
+      local okV, value = pcall(function() return stat[fieldName] end)
+      if okV and type(value) == "string" then
+        for argText in value:gmatch("ApplyEquipmentStatus%(([^%)]*)%)") do
+          local parts = {}
+          for part in argText:gmatch("[^,]+") do parts[#parts + 1] = (part:gsub("^%s+", ""):gsub("%s+$", "")) end
+          -- ApplyEquipmentStatus(MainHand, STATUS, ...) or with a target first: (SELF, MainHand, STATUS, ...)
+          local i = (parts[1] == "SELF" or parts[1] == "TARGET" or parts[1] == "OWNER") and 2 or 1
+          add(parts[i], parts[i + 1])
+        end
+      elseif okV and value ~= nil then
+        -- engine functor objects (see SkynetSpells.eachFunctor)
+        pcall(function()
+          for _, g in pairs(value) do
+            local inner = g.Functors
+            local list = (inner ~= nil and type(inner) ~= "string") and inner or { g }
+            for _, fn in pairs(list) do
+              if tostring(fn.TypeId or "") == "ApplyEquipmentStatus" then add(fn.EquipmentSlot, fn.StatusId) end
+            end
+          end
+        end)
+      end
+    end
+  end)
+  G.equipCache[id] = out
+  return out
+end
+
+function G.equipmentAffected(caster, spellId)
+  local list = G.equipmentStatuses(spellId)
+  if #list == 0 then return false end
+  local anyItem = false
+  for _, e in ipairs(list) do
+    local item = equippedIn(caster, e.slot)
+    if item then
+      anyItem = true
+      if hasStatus(item, e.status) then return true, e.status .. " is already on the " .. e.slot end
+    end
+  end
+  if not anyItem then return true, "no " .. list[1].slot .. " to put it on" end
+  return false
 end
 
 -- What the enemy has and what is going on around it right now (every field optional).

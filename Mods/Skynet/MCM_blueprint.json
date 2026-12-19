@@ -106,15 +106,43 @@
               }
             },
             {
-              "Id": "EnablePassiveCapping",
-              "Name": "Passive Cap (Performance)",
+              "Id": "SpellsWeighed",
+              "Name": "Spells Skynet weighs per character",
               "Type": "slider_int",
-              "Default": 20,
-              "Description": "Max passives a creature can have before Skynet limits spell evaluation to reduce lag. Set to 0 to disable. Increase if you have fewer mods, decrease if you have heavy mod lists.",
+              "Default": 60,
+              "Description": "When Skynet picks a character's action it weighs every spell they have - weapon attacks first, then attack and control spells, then the rest - up to this many. Only very big modded spell books reach 60. 0 = no limit (every spell, however many). Each spell weighed adds about 3 ms every time Skynet picks an action (a few times a turn), so lower it if turns stutter on characters with huge spell books. Applies from the next round.",
               "Options": {
                 "Min": 0,
-                "Max": 100
+                "Max": 200
               }
+            },
+            {
+              "Id": "HideAIRiskSpells",
+              "Name": "Hide AI-risk spells from the base game AI",
+              "Type": "checkbox",
+              "Default": true,
+              "Description": "Spells What Caused the Crash flags as too much for the game's own AI (it ran out of memory scoring the Command container on Wyll's turn) are marked so the base game AI never uses them. Skynet still casts them. A spell is hidden for everyone who has it, so characters the base game AI plays will not use it. Done when each level starts (a few dozen spells, before the first turn), and straight away when you switch it in MCM while playing. Needs What Caused the Crash (its AI risk spells tab shows the list). Check one: !skynet_aihide_check <spell>."
+            },
+            {
+              "Id": "HideModEditedSpells",
+              "Name": "Hide every mod-edited spell from the base game AI (strong)",
+              "Type": "checkbox",
+              "Default": false,
+              "Description": "Also hides every spell a mod added or changed - in a big mod list that is most spells (What Caused the Crash's AI risk spells tab shows how many). Skynet still casts them, but anyone the base game AI plays - characters Skynet does not control, and the rest of a turn Skynet hands back - is left with only the game's own unchanged spells. Best switched on after the save has loaded: it applies straight away, 100 spells every quarter second (about a minute for 27,000), never while the level is still loading. Left on, it starts 15 seconds after each level starts. Switching it off gives the spells back the same way."
+            },
+            {
+              "Id": "HideExtraordinarySpells",
+              "Name": "Only Skynet uses Heroic Action Surge, Hyper Focus and Dig Deeper",
+              "Type": "checkbox",
+              "Default": true,
+              "Description": "The Rest System gives every humanoid NPC these three, and each makes the caster sick for 3 turns from its next turn (Slimy Doom, Blinding Sickness, Flesh Rot). The game's own AI used them whenever it could - Heroic Action Surge at full HP, then nothing done with the extra action. With this on, the base game AI never sees them, and Skynet casts them only when its own rule says it is worth it: Heroic Action Surge when its side is losing on HP, or to finish off a nearly dead foe that could take half of its remaining HP in one round (an attack must reach either way), Hyper Focus below 80% HP when its attacks keep missing, Dig Deeper below 50% HP once Second Wind is gone. Characters Skynet does not play won't use them at all. Hidden as each level starts, and straight away when you switch it while playing; switching it off gives the game's AI its own flags back. Check one: !skynet_aihide_check Shout_HeroicActionSurge."
+            },
+            {
+              "Id": "EndTurnAfterKill",
+              "Name": "Crash guard: end a turn right after a kill when only movement is left",
+              "Type": "checkbox",
+              "Default": false,
+              "Description": "When a character you don't control (an enemy, an NPC ally, an origin outside the party) kills someone during its own turn and has no action, no bonus action and no extra attack left, its turn ends right there instead of an AI working out where to walk with the rest. Made for the Grove raid crash: the game died about 3 seconds after Remira's fire-arrow kill, with the base game AI left holding only her movement. Works whoever plays the turn, including one already running when a save was loaded; while Skynet is still playing a turn nothing is cut - Skynet ends it instead of handing the leftover movement to the base game AI. Your party's turns are never touched. Cost: that character doesn't use the rest of its movement after a kill. Applies straight away, no reload. Each decision is listed in Script Extender/skynet/kill_guard.txt; console: !skynet_killguard."
             }
           ]
         },
